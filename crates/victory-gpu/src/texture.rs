@@ -378,6 +378,14 @@ fn no_wait() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_NO_WAIT").is_some_and(|v| v == "1"))
 }
 
+/// Whether a refresh that does not wait ([`no_wait`]) reads a staging buffer
+/// never filled through the kernel while the runtime remaps title memory
+/// (`VICTORY_TEXTURE_FIRST_UNLOCKED=1`), instead of waiting for the remap.
+fn first_unlocked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_FIRST_UNLOCKED").is_some_and(|v| v == "1"))
+}
+
 /// Whether a refresh that does not wait ([`no_wait`]) and finds a page
 /// missing fills a staging buffer that was never filled from the pages that
 /// are there (`VICTORY_TEXTURE_FILL=0`: it was left as it was made).
@@ -1348,10 +1356,20 @@ impl Staging {
             // Not waited for: while the runtime remaps title memory the
             // texture is read through the kernel instead, whole or not at
             // all (`no_wait`).
-            let Some(mapped) = crate::watch::title_memory_reading_now() else {
-                return self.refresh_unlocked(last, size);
-            };
-            mapped
+            match crate::watch::title_memory_reading_now() {
+                Some(mapped) => mapped,
+                // Except a staging buffer never filled: its first read is
+                // the only one a texture picked by index gets (its staging
+                // buffer goes with the upload, `fill_unlocked`), and one
+                // through the kernel mid-remap took pages being changed for
+                // good. The floral shirt at the boat had neon blocks or
+                // other shirts black ones in 4 laptop runs of 5 that way,
+                // none of 1 waiting for every refresh (lap-wait0-a).
+                // `VICTORY_TEXTURE_FIRST_UNLOCKED=1`: read through the
+                // kernel, as before.
+                None if last.hash.is_none() && !first_unlocked() => waited(2, crate::watch::title_memory_reading),
+                None => return self.refresh_unlocked(last, size),
+            }
         } else {
             waited(2, crate::watch::title_memory_reading)
         };
