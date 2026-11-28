@@ -4,7 +4,8 @@
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
 # -Build        target\diag (the default, the build all measurements are of) or target\release
 # -More         other settings: -More @{VICTORY_PANEL='1'}
-# -Console      series-x (the default) or series-s: the console model the title sees (less memory, lower resolution)
+# -Console      series-x (the default) or series-s: the console model the title sees (less memory, lower resolution;
+#               the title's own upscaler on both, not FidelityFX: smooth hair)
 # -LowMemory    the card reads the game's memory where it is instead of from copies: about 1 GB less RAM, for PCs whose
 #               graphics share their memory (integrated). On a card of its own it reads over PCIe: no slower on Windows
 #               with a 7900 XTX, 2.5 times slower on Linux/Proton (RADV) with one.
@@ -50,6 +51,13 @@ if ($LowMemory) {
     $settings.VICTORY_SPILL_SHADERS = '1'
     # Device-removed data with the faulting address only, no breadcrumbs: 0.2-0.3 GB less RAM (Series X, run xb4).
     $settings.VICTORY_D3D12_DRED = 'faults'
+}
+if ($Console -eq 'series-s') {
+    # The title's own upscaler, as on Series X, not FidelityFX: with FidelityFX hair and beards come out speckled
+    # (bright dots through them and along their edges), with its own they are smooth. Same render size (2/3), 24.7
+    # fps against 19.7-20.5, RAM within the runs' spread (desktop, -LowMemory: run hair-up6 against svideo1, shair1).
+    # -More @{VICTORY_UPSCALER='7'} for FidelityFX.
+    $settings.VICTORY_UPSCALER = '6'
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }

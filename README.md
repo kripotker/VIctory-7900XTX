@@ -73,7 +73,9 @@ the PC's memory: with `-Console series-s`, 23.5 GB in all (15.8 GB RAM, 7.7 GB
 of the card's) at the opening's boat scene, against 27.9 GB without it. On a
 card of its own it can be much slower (2.5 times on Linux/Proton with RADV), so
 it is off by default. `-Console series-s` runs the smaller
-console model: less memory, lower resolution.
+console model: less memory, lower resolution. The script gives it the title's
+own upscaler, as on Series X: with FidelityFX, the console's choice, hair and
+beards come out speckled.
 
 On a hybrid-graphics PC, the runtime and offline pipeline checks prefer a
 high-performance adapter with Shader Model 6.6. The runtime logs its adapter
