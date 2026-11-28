@@ -45,8 +45,8 @@ if ($LowMemory) {
     # 230-320 s: windows ~0.9 GB, were ~1.6; 41.8-45.4 ms a frame, p99 122-171 ms (were 48.8-49.0, 197-216; runs stail1,
     # stail2 against sbase1, sbase2). Peak RAM within the runs' spread (a scene change at ~180 s sets it either way).
     $settings.VICTORY_TAIL_TO_MAPPED = '1'
-    # Shader containers in a temporary file, read back on first use: 189 MB less (Series S, run sspill1; all 3,299
-    # used shaders translated as before).
+    # Shader containers and translations in a temporary file, read back on first use and when a pipeline is made:
+    # 189 + 204 MB less (Series S, runs sspill1, sdxil1; all 3,299 used shaders translated as before).
     $settings.VICTORY_SPILL_SHADERS = '1'
     # Device-removed data with the faulting address only, no breadcrumbs: 0.2-0.3 GB less RAM (Series X, run xb4).
     $settings.VICTORY_D3D12_DRED = 'faults'

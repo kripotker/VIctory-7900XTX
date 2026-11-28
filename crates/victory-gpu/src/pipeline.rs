@@ -81,8 +81,8 @@ impl std::fmt::Debug for Shader {
     }
 }
 
-/// Where a container's bytes are: here, or in the spill file at an
-/// offset, of a length ([`spill`]).
+/// Where a container's or a translation's bytes are: here, or in the
+/// spill file at an offset, of a length ([`spill`]).
 enum Kept {
     Here(Vec<u8>),
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -90,26 +90,45 @@ enum Kept {
 }
 
 impl Kept {
+    /// `bytes` in the spill file if it is on and takes them, else here.
+    fn new(bytes: Vec<u8>) -> Kept {
+        #[cfg(windows)]
+        if let Ok(len) = u32::try_from(bytes.len())
+            && let Some(at) = spill::write(&bytes)
+        {
+            return Kept::Spilled(at, len);
+        }
+        Kept::Here(bytes)
+    }
+
     fn len(&self) -> usize {
         match self {
             Kept::Here(bytes) => bytes.len(),
             Kept::Spilled(_, len) => *len as usize,
         }
     }
-}
 
-impl Shader {
-    /// The container's bytes, read back from the spill file if they went
-    /// there (on a shader's first use and few times after: its translation,
-    /// the scan for stores through picked views).
-    pub(crate) fn container(&self) -> std::borrow::Cow<'_, [u8]> {
-        match &self.container {
+    fn here(&self) -> bool {
+        matches!(self, Kept::Here(_))
+    }
+
+    /// The bytes, read back from the spill file if they went there.
+    fn bytes(&self) -> std::borrow::Cow<'_, [u8]> {
+        match self {
             Kept::Here(bytes) => std::borrow::Cow::Borrowed(bytes),
             #[cfg(windows)]
             Kept::Spilled(at, len) => std::borrow::Cow::Owned(spill::read(*at, *len)),
             #[cfg(not(windows))]
             Kept::Spilled(..) => std::borrow::Cow::Borrowed(&[]),
         }
+    }
+}
+
+impl Shader {
+    /// The container's bytes (on a shader's first use and few times after:
+    /// its translation, the scan for stores through picked views).
+    pub(crate) fn container(&self) -> std::borrow::Cow<'_, [u8]> {
+        self.container.bytes()
     }
 }
 
@@ -247,15 +266,11 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .entry(*full.as_bytes())
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            #[cfg(windows)]
-            let spilled = u32::try_from(bytes.len()).ok().and_then(|len| Some(Kept::Spilled(spill::write(bytes)?, len)));
-            #[cfg(not(windows))]
-            let spilled = None;
+            let container = Kept::new(bytes.to_vec());
             // (Those in memory are counted with the containers' bytes.)
-            let container = spilled.unwrap_or_else(|| {
+            if container.here() {
                 KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
-                Kept::Here(bytes.to_vec())
-            });
+            }
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
@@ -276,7 +291,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 /// A translated shader and the console resources its code reads.
 #[cfg(windows)]
 pub(crate) struct Translated {
+    /// Its `dxil` is empty: the code is in [`Translated::dxil`].
     pub(crate) host: victory_shader::emit::HostShader,
+    /// The host code, needed when a host pipeline is made.
+    code: Kept,
     /// A compute program's threads in a group.
     pub(crate) threads: Option<[u32; 3]>,
     pub(crate) used: Vec<victory_shader::UsedResource>,
@@ -289,6 +307,14 @@ pub(crate) struct Translated {
     /// Whether it stores through a view it picks from the heap by an index,
     /// once asked (`crate::picked`).
     pub(crate) picks: std::sync::atomic::AtomicU8,
+}
+
+#[cfg(windows)]
+impl Translated {
+    /// The host code (DXIL), read back from the spill file if it went there.
+    pub(crate) fn dxil(&self) -> std::borrow::Cow<'_, [u8]> {
+        self.code.bytes()
+    }
 }
 
 #[cfg(windows)]
@@ -310,12 +336,14 @@ impl Shader {
                     let stem = format!("{}.{}", self.hash, self.stage);
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &*self.container());
                     if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &*t.dxil());
                     }
                 }
                 if let Ok(t) = &done {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    if t.code.here() {
+                        KEPT[3].fetch_add(t.code.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
                 match &done {
                     Ok(t) => tracing::info!(
@@ -378,8 +406,11 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         .map(|p| p.used)
         .unwrap_or_default();
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
+    let mut host = host;
+    let code = Kept::new(std::mem::take(&mut host.dxil));
     Ok(Translated {
         host,
+        code,
         threads,
         used,
         tables,
