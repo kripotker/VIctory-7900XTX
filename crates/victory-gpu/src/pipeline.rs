@@ -60,7 +60,11 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    container: Vec<u8>,
+    container: Kept,
+    /// Whether it is a stage of the ray-tracing structure builder
+    /// ([`of_builder`]), found when it was first seen.
+    #[cfg(windows)]
+    builder: bool,
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
@@ -74,6 +78,137 @@ pub(crate) struct Shader {
 impl std::fmt::Debug for Shader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} {}", self.stage, self.hash)
+    }
+}
+
+/// Where a container's bytes are: here, or in the spill file at an
+/// offset, of a length ([`spill`]).
+enum Kept {
+    Here(Vec<u8>),
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Spilled(u64, u32),
+}
+
+impl Kept {
+    fn len(&self) -> usize {
+        match self {
+            Kept::Here(bytes) => bytes.len(),
+            Kept::Spilled(_, len) => *len as usize,
+        }
+    }
+}
+
+impl Shader {
+    /// The container's bytes, read back from the spill file if they went
+    /// there (on a shader's first use and few times after: its translation,
+    /// the scan for stores through picked views).
+    pub(crate) fn container(&self) -> std::borrow::Cow<'_, [u8]> {
+        match &self.container {
+            Kept::Here(bytes) => std::borrow::Cow::Borrowed(bytes),
+            #[cfg(windows)]
+            Kept::Spilled(at, len) => std::borrow::Cow::Owned(spill::read(*at, *len)),
+            #[cfg(not(windows))]
+            Kept::Spilled(..) => std::borrow::Cow::Borrowed(&[]),
+        }
+    }
+}
+
+/// Shader containers in a file of their own instead of memory
+/// (`VICTORY_SPILL_SHADERS=1`, `play.ps1 -LowMemory`): the title hands over
+/// some 19,000 (189 MB, Series S at the boat) for pipelines it creates in
+/// its first seconds, and draws with about 3,300 of them, each translated
+/// once on first use. The file is in the system's temporary folder and is
+/// deleted when the process ends; what the system keeps of it in its cache
+/// is memory it can take back.
+#[cfg(windows)]
+mod spill {
+    use std::fs::File;
+    use std::os::windows::fs::FileExt;
+    use std::path::Path;
+    use std::sync::{Mutex, OnceLock};
+
+    pub(super) struct Spill {
+        file: File,
+        /// Where the next container goes.
+        end: Mutex<u64>,
+    }
+
+    impl Spill {
+        /// A new file at `path`, deleted when it is closed.
+        pub(super) fn open(path: &Path) -> std::io::Result<Spill> {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+                .open(path)?;
+            Ok(Spill { file, end: Mutex::new(0) })
+        }
+
+        /// Writes `bytes`: where they are, or `None` if the write failed.
+        pub(super) fn write(&self, bytes: &[u8]) -> Option<u64> {
+            let at = {
+                let mut end = self.end.lock().unwrap_or_else(|e| e.into_inner());
+                let at = *end;
+                *end += bytes.len() as u64;
+                at
+            };
+            let mut done = 0;
+            while done < bytes.len() {
+                match self.file.seek_write(&bytes[done..], at + done as u64) {
+                    Ok(n) if n > 0 => done += n,
+                    _ => return None,
+                }
+            }
+            Some(at)
+        }
+
+        /// The `len` bytes written at `at`; empty if they cannot be read.
+        pub(super) fn read(&self, at: u64, len: u32) -> Vec<u8> {
+            let mut out = vec![0u8; len as usize];
+            let mut done = 0;
+            while done < out.len() {
+                match self.file.seek_read(&mut out[done..], at + done as u64) {
+                    Ok(n) if n > 0 => done += n,
+                    r => {
+                        tracing::error!(at, len, result = ?r, "a shader container could not be read back from its file");
+                        return Vec::new();
+                    }
+                }
+            }
+            out
+        }
+    }
+
+    static SPILL: OnceLock<Option<Spill>> = OnceLock::new();
+
+    fn spill() -> Option<&'static Spill> {
+        SPILL
+            .get_or_init(|| {
+                if !std::env::var_os("VICTORY_SPILL_SHADERS").is_some_and(|v| v == "1") {
+                    return None;
+                }
+                let path = std::env::temp_dir().join(format!("victory-shaders-{}.bin", std::process::id()));
+                Spill::open(&path)
+                    .inspect_err(|e| tracing::warn!(error = %e, path = %path.display(), "no file for shader containers; they stay in memory"))
+                    .ok()
+            })
+            .as_ref()
+    }
+
+    /// Writes `bytes` to the file: where they are, or `None` (off, or the
+    /// write failed: the caller keeps them).
+    pub(super) fn write(bytes: &[u8]) -> Option<u64> {
+        spill()?.write(bytes)
+    }
+
+    /// The `len` bytes written at `at`; empty if they cannot be read back
+    /// (the shader then does not translate, and says so).
+    pub(super) fn read(at: u64, len: u32) -> Vec<u8> {
+        spill().map_or_else(Vec::new, |s| s.read(at, len))
     }
 }
 
@@ -112,11 +247,21 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .entry(*full.as_bytes())
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(windows)]
+            let spilled = u32::try_from(bytes.len()).ok().and_then(|len| Some(Kept::Spilled(spill::write(bytes)?, len)));
+            #[cfg(not(windows))]
+            let spilled = None;
+            // (Those in memory are counted with the containers' bytes.)
+            let container = spilled.unwrap_or_else(|| {
+                KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                Kept::Here(bytes.to_vec())
+            });
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
-                container: bytes.to_vec(),
+                container,
+                #[cfg(windows)]
+                builder: stage == "compute" && builder_container(bytes),
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
@@ -155,7 +300,7 @@ impl Shader {
             .get_or_init(|| {
                 let done = {
                     let _translation = crate::timeline::span("pipeline: translate a shader");
-                    translate(&self.container)
+                    translate(&self.container())
                 };
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
@@ -163,7 +308,7 @@ impl Shader {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
+                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &*self.container());
                     if let Ok(t) = &done {
                         let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
                     }
@@ -198,7 +343,8 @@ impl Shader {
     /// The console programs of the container; `None` if they are not known.
     pub(crate) fn programs(&self) -> Option<Vec<victory_shader::NativeProgram>> {
         use victory_shader::{Container, FourCC};
-        let c = Container::parse(&self.container).ok()?;
+        let bytes = self.container();
+        let c = Container::parse(&bytes).ok()?;
         let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
         victory_shader::native_programs(part.data).ok()
     }
@@ -288,12 +434,15 @@ static BUILDER: Mutex<Builder> = Mutex::new(Builder {
 /// Whether `shaders` are a pipeline of the structure builder.
 #[cfg(windows)]
 fn of_builder(shaders: &[Arc<Shader>]) -> bool {
+    matches!(shaders, [shader] if shader.builder)
+}
+
+/// Whether the compute container `bytes` is a stage of the structure
+/// builder: a program with a spilled user-data table.
+#[cfg(windows)]
+fn builder_container(bytes: &[u8]) -> bool {
     use victory_shader::{Container, FourCC};
-    let [shader] = shaders else { return false };
-    if shader.stage != "compute" {
-        return false;
-    }
-    let Ok(c) = Container::parse(&shader.container) else {
+    let Ok(c) = Container::parse(bytes) else {
         return false;
     };
     c.part(FourCC::DXIL)
@@ -819,8 +968,35 @@ mod tests {
         pipeline(p)
             .shaders
             .iter()
-            .map(|s| (s.stage, s.container.clone()))
+            .map(|s| (s.stage, s.container().into_owned()))
             .collect()
+    }
+
+    /// Containers written to the spill file read back as they were, from
+    /// threads at once, and the file goes when it is closed.
+    #[cfg(windows)]
+    #[test]
+    fn spilled_containers_read_back() {
+        let path = std::env::temp_dir().join(format!("victory-spill-test-{}.bin", std::process::id()));
+        let spill = std::sync::Arc::new(super::spill::Spill::open(&path).unwrap());
+        let written: Vec<(Vec<u8>, u64)> = std::thread::scope(|s| {
+            let threads: Vec<_> = (0..8u8)
+                .map(|t| {
+                    let spill = spill.clone();
+                    s.spawn(move || {
+                        let bytes: Vec<u8> = (0..1000 + 37 * usize::from(t)).map(|i| (i as u8) ^ t).collect();
+                        let at = spill.write(&bytes).unwrap();
+                        (bytes, at)
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        for (bytes, at) in &written {
+            assert_eq!(&spill.read(*at, bytes.len() as u32), bytes);
+        }
+        drop(spill);
+        assert!(!path.exists());
     }
 
     #[test]
