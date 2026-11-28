@@ -61,8 +61,10 @@ pub fn parse_output(spec: &str) -> Option<(u32, u32)> {
 }
 
 /// `VICTORY_RENDER_SCALE=<s>`, 0.5 to 1.0 (0.5: half the output's width and
-/// height): the title's own upscaler's scale (Series X; 2/3 without it).
-/// Tested at 1.0 (run res-4); below 2/3 the title's largest render size
+/// height): the title's own upscaler's scale (2/3 without it). Tested at 1.0
+/// on Series X (run res-4) and on Series S (run hair-full3: 20.1 fps against
+/// 24.7, RAM within the runs' spread), where above 2/3 Series S's render target
+/// budgets become Series X's ([`TARGET_POOL_S`]); below 2/3 the title's largest render size
 /// (+0x94, max(2/3, scale)) stays at 2/3. `None` if unset or out of range
 /// (said why).
 pub fn asked_render_scale() -> Option<f32> {
@@ -158,6 +160,29 @@ pub const OWN_SCALE: Site = Site {
     what: "the title's own upscaler's render scale",
     bytes: &[0xc7, 0x81, 0x90, 0x00, 0x00, 0x00, 0xab, 0xaa, 0x2a, 0x3f],
 };
+
+/// Series S's budgets for render targets, which leave no room above a render scale
+/// of 2/3 (runs hair-full at 1.0, hair-s08 at 0.8: the title stops at its `int3` ~4 s
+/// in). With [`asked_render_scale`] above 2/3 both become Series X's; neither is read
+/// on Series X. The first: the sizes of the title's graphics memory pools, two rows of
+/// nine (+0x146186250, the row picked by +0x140075140, read at +0x141e1cedb), the
+/// third (loop case 2 at +0x141e1d418, allocator +0x1471c2808): 1277 MiB on Series S,
+/// 2199 on Series X; out of it, +0x144fac40e calls the `int3` at +0x142219650.
+pub const TARGET_POOL_S: Site = Site { at: 0x6186268, what: "Series S's render targets' pool", bytes: &[0x00, 0x00, 0xd0, 0x4f, 0, 0, 0, 0] };
+
+/// The second: the 64 KiB blocks for the frame's transient targets (+0x141d488a0,
+/// `mov eax, 1290h`: 297 MiB; 2c60h, 710 MiB, on Series X), checked against what a
+/// frame needs at +0x142473e83 (432 MiB at 1.0 on Series S, run hair-full-p2).
+pub const TRANSIENT_BLOCKS_S: Site = Site { at: 0x1d488ac, what: "Series S's transient targets' blocks", bytes: &[0xb8, 0x90, 0x12, 0x00, 0x00] };
+
+/// What goes at the two: Series X's sizes.
+pub const TARGET_POOL_X: [u8; 8] = (2199u64 << 20).to_le_bytes();
+pub const TRANSIENT_BLOCKS_X: [u8; 5] = [0xb8, 0x60, 0x2c, 0x00, 0x00];
+
+/// Whether `scale` needs more than Series S's budgets.
+pub fn needs_larger_budgets(scale: f32) -> bool {
+    scale > 2.0 / 3.0 + 1e-3
+}
 
 /// FidelityFX's render size method, +0x28ef680, and its padding: the scale
 /// is 1.0 (+0x5fc6ed8) or, on Series S, 2/3 (+0x615d95c), loaded at +0x28
@@ -306,6 +331,10 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     }
     if let Some(s) = asked_render_scale() {
         asked.push((&OWN_SCALE, own_scale_code(s), format!("{s}")));
+        if needs_larger_budgets(s) {
+            asked.push((&TARGET_POOL_S, TARGET_POOL_X.to_vec(), "Series X's".into()));
+            asked.push((&TRANSIENT_BLOCKS_S, TRANSIENT_BLOCKS_X.to_vec(), "Series X's".into()));
+        }
     }
     if let Some(s) = asked_ffx_scale() {
         asked.push((&FFX_SCALE, ffx_scale_code(s), format!("{s}")));
@@ -406,6 +435,18 @@ mod tests {
     }
 
     #[cfg(windows)]
+    #[test]
+    fn larger_budgets_only_above_two_thirds() {
+        assert!(!needs_larger_budgets(2.0 / 3.0));
+        assert!(!needs_larger_budgets(0.667));
+        assert!(!needs_larger_budgets(0.5));
+        assert!(needs_larger_budgets(0.8));
+        assert!(needs_larger_budgets(1.0));
+        assert_eq!(TARGET_POOL_S.bytes, (1277u64 << 20).to_le_bytes());
+        assert_eq!(TARGET_POOL_X.len(), TARGET_POOL_S.bytes.len());
+        assert_eq!(TRANSIENT_BLOCKS_X.len(), TRANSIENT_BLOCKS_S.bytes.len());
+    }
+
     #[test]
     fn a_site_is_written_only_over_its_bytes() {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, VirtualAlloc, VirtualFree};
