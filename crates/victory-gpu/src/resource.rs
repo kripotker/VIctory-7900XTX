@@ -2069,6 +2069,31 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 /// Every caller uses it at once, within the title's call.
 /// Called before a submission starts, by the thread that submits.
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
+/// How long a host copy of a texture the title fills stays idle before it
+/// goes where the card's memory is the PC's (`Host::shares_memory`): the
+/// card's room keeps idle copies for 10 minutes ([`crate::host::vram_keep`]),
+/// and on such a card that room is RAM the rest of the process needs (the
+/// 32 GB laptop the -LowMemory settings are for).
+/// `VICTORY_TEXTURE_IDLE_S=<seconds>` sets it on any card; unset or 0: the
+/// card's rules (`None`).
+/// shortcut: not on by itself where the card shares the PC's memory: at 30 s
+/// (Series S on a 7900 XTX) the card held 6.4 GB at 300 s against ~7.7, and
+/// one run of two had neon blocks on the floral shirt (runs sidle30,
+/// sidle30b; the race shows in about one run in four without it too). To be
+/// measured on the shared-memory laptop.
+#[cfg(windows)]
+fn shared_idle_ms() -> Option<u64> {
+    static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        let set = std::env::var("VICTORY_TEXTURE_IDLE_S").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        // (Said in the log either way, for runs on such a card.)
+        let _ = crate::host::host().map(|h| h.shares_memory());
+        let ms = set.filter(|&s| s > 0).map(|s| s * 1000);
+        tracing::info!(idle_ms = ?ms, "idle host copies of textures go after this, whatever room the card has");
+        ms
+    })
+}
+
 #[cfg(windows)]
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
@@ -2100,6 +2125,7 @@ pub(crate) fn let_go_idle() {
         // limit) were let go and made again in the next seconds, with frames
         // of 1-6 s (Series X, runs x-final3, xb0).
         _ if crate::residency::pressured() => (10_000, 512 << 20),
+        _ if let Some(ms) = shared_idle_ms() => (ms, u64::MAX),
         Some([budget, used, ..]) if keep => {
             let used = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()

@@ -9992,6 +9992,24 @@ impl Host {
     /// Whether buffers can lie in the card's memory and be mapped by the CPU
     /// (`D3D12_HEAP_TYPE_GPU_UPLOAD`: a resizable BAR, and a system and driver
     /// that offer it); logged once.
+    /// Whether the card's memory is the PC's (an integrated card: the
+    /// adapter says it is UMA). Its textures then take RAM like anything.
+    pub(crate) fn shares_memory(&self) -> bool {
+        static UMA: OnceLock<bool> = OnceLock::new();
+        *UMA.get_or_init(|| {
+            let mut a = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
+            // SAFETY: writes `a` of the given size.
+            let ok = unsafe {
+                self.device
+                    .CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, (&raw mut a).cast(), size_of_val(&a) as u32)
+                    .is_ok()
+            };
+            let uma = ok && a.UMA.as_bool();
+            tracing::info!(uma, cache_coherent = ok && a.CacheCoherentUMA.as_bool(), "the card's memory is the PC's (UMA)");
+            uma
+        })
+    }
+
     pub(crate) fn mapped_card_memory(&self) -> bool {
         static THERE: OnceLock<bool> = OnceLock::new();
         *THERE.get_or_init(|| {
