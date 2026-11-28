@@ -41,6 +41,10 @@ if ($LowMemory) {
     # frame (runs shirt-l, shirt-m; was 16.2 + 11.7 = 27.9 GB, 41.3 ms without these, run shirt-a). Series X: 27.0-27.6
     # GB, at the edge of a 32 GB PC (runs x-final2, x-final3).
     $settings.VICTORY_TEXTURE_BLOCK_MB = '16'; $settings.VICTORY_RIPE_BLOCKS = '4'; $settings.VICTORY_WINDOW_TAILS = '1'
+    # Root views' windows end where the title's mapped pages end, not at their 4 MiB cell's end. Series S at the boat,
+    # 230-320 s: windows ~0.9 GB, were ~1.6; 41.8-45.4 ms a frame, p99 122-171 ms (were 48.8-49.0, 197-216; runs stail1,
+    # stail2 against sbase1, sbase2). Peak RAM within the runs' spread (a scene change at ~180 s sets it either way).
+    $settings.VICTORY_TAIL_TO_MAPPED = '1'
     # Device-removed data with the faulting address only, no breadcrumbs: 0.2-0.3 GB less RAM (Series X, run xb4).
     $settings.VICTORY_D3D12_DRED = 'faults'
 }

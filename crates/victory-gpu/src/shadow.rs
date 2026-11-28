@@ -5417,6 +5417,36 @@ fn tail_of(address: u64, end: u64) -> (u64, u64) {
     (start, cell + len - start)
 }
 
+/// Whether a tail ends where the title's mapped pages after the ask end
+/// ([`tail_reach`]) instead of at its cell's end: a root view cannot read
+/// memory the title has not mapped (the console's card would fault), and
+/// the rest of the cell was a buffer of zeros the driver holds in the PC's
+/// memory (Series S: windows of 1709 MB over 1254 MB of title memory, of
+/// them 1161 MB root views' tails). `VICTORY_TAIL_TO_MAPPED=1`.
+fn tail_to_mapped() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| tails() && std::env::var_os("VICTORY_TAIL_TO_MAPPED").is_some_and(|v| v == "1"))
+}
+
+/// How far a tail ask at `address` must reach, at most `cell_end`: the end
+/// of the run of views of physical pages from `address` on, on a step
+/// ([`TAIL_STEP`]). The cell's end when that is off, when `address` is in
+/// no such view (memory of another kind), or when memory goes on past the
+/// run (`committed`, asked only when a window is to be made).
+fn tail_reach(address: u64, cell_end: u64, committed: impl Fn(u64) -> bool) -> u64 {
+    if !tail_to_mapped() {
+        return cell_end;
+    }
+    let runs = crate::inplace::shown_runs(address as usize, (cell_end - address) as usize);
+    match runs.first() {
+        Some(&(at, bytes)) if at as u64 == address => {
+            let reach = (address + bytes as u64).next_multiple_of(TAIL_STEP).min(cell_end);
+            if reach < cell_end && committed(address + bytes as u64) { cell_end } else { reach }
+        }
+        _ => cell_end,
+    }
+}
+
 /// Of `windows` (start, bytes), the one an ask of `[address, end)` that
 /// may take any window takes ([`find_any`]): the longest that holds the
 /// whole range.
@@ -5459,13 +5489,14 @@ fn cover(windows: impl Iterator<Item = (u64, u64)>) -> u64 {
 
 /// Of `windows` (start, bytes; in order), the longest tail a tail ask at
 /// `address` can take: the first that begins in the ask's cell at or below
-/// the ask's page and ends where the cell ends.
-fn longest_tail(windows: impl Iterator<Item = (u64, u64)>, address: u64, end: u64) -> Option<(u64, u64)> {
+/// the ask's page and ends at `reach` ([`tail_reach`]) or later, within the
+/// cell; of those beginning there, the longest.
+fn longest_tail(windows: impl Iterator<Item = (u64, u64)>, address: u64, end: u64, reach: u64) -> Option<(u64, u64)> {
     let (cell, len) = window_of(address, end, WINDOW);
     let step = address & !(TAIL_STEP - 1);
     windows
-        .filter(|&(start, bytes)| start >= cell && start <= step && start + bytes == cell + len)
-        .min()
+        .filter(|&(start, bytes)| start >= cell && start <= step && (reach..=cell + len).contains(&(start + bytes)))
+        .min_by_key(|&(start, bytes)| (start, std::cmp::Reverse(bytes)))
 }
 
 /// Whether `[address, address + len)` lies in one title buffer.
@@ -5572,8 +5603,14 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     }
     let map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
     let (start, len) = if unsized_ask && tails() {
+        let cell_end = cell + WINDOW;
+        // (Without the kernel: the window there, if any, is taken as is.)
+        let reach = tail_reach(address, cell_end, |_| false);
         let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-        longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
+        longest_tail(there, address, end, reach).unwrap_or_else(|| {
+            let (start, _) = tail_of(address, end);
+            (start, tail_reach(address, cell_end, |at| crate::texture::committed(at as *const u8, 1)) - start)
+        })
     } else if any && fine() && !unsized_ask {
         // The windows that begin in the ask's cell at or below the ask (one
         // that begins in a cell below and reaches this far is passed over:
@@ -5852,8 +5889,8 @@ mod window_tests {
         let end = cell + WINDOW;
         let tail = |from: u64| (cell + from, WINDOW - from);
         // Nothing there, or only tails that begin above the ask.
-        assert_eq!(longest_tail([].into_iter(), ask, ask + 1), None);
-        assert_eq!(longest_tail([tail(0x20_0000)].into_iter(), ask, ask + 1), None);
+        assert_eq!(longest_tail([].into_iter(), ask, ask + 1, end), None);
+        assert_eq!(longest_tail([tail(0x20_0000)].into_iter(), ask, ask + 1, end), None);
         // The longest of those that hold the ask; windows that do not reach
         // the cell's end (cut on a finer grid for asks with a length) and
         // windows of other cells are not tails.
@@ -5865,12 +5902,19 @@ mod window_tests {
             (cell + 0x10_0000, 0x4_0000),
             tail(0x20_0000),
         ];
-        assert_eq!(longest_tail(there.into_iter(), ask, ask + 1), Some(tail(0x8_0000)));
+        assert_eq!(longest_tail(there.into_iter(), ask, ask + 1, end), Some(tail(0x8_0000)));
         let (start, bytes) = tail(0x8_0000);
         assert!(start <= ask && start + bytes == end);
         // The whole cell's window is the longest tail of all.
         let with_whole = [(cell, WINDOW), tail(0x8_0000)];
-        assert_eq!(longest_tail(with_whole.into_iter(), ask, ask + 1), Some((cell, WINDOW)));
+        assert_eq!(longest_tail(with_whole.into_iter(), ask, ask + 1, end), Some((cell, WINDOW)));
+        // Tails cut where the mapped pages end: one reaching far enough is
+        // taken, the lowest and then the longest; one ending short is not.
+        let short = |from: u64, to: u64| (cell + from, to - from);
+        let cut = [short(0x8_0000, 0x18_0000), short(0x8_0000, 0x24_0000), short(0x10_0000, 0x30_0000)];
+        assert_eq!(longest_tail(cut.into_iter(), ask, ask + 1, cell + 0x14_0000), Some(short(0x8_0000, 0x24_0000)));
+        assert_eq!(longest_tail(cut.into_iter(), ask, ask + 1, cell + 0x28_0000), Some(short(0x10_0000, 0x30_0000)));
+        assert_eq!(longest_tail(cut.into_iter(), ask, ask + 1, cell + 0x34_0000), None);
     }
 
     /// The setting takes powers of two from 64 KiB to 4 MiB; anything else
