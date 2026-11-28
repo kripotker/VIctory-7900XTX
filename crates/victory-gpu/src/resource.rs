@@ -2046,6 +2046,33 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
     }
 }
 
+/// How long a host copy of a texture the title fills stays idle before it
+/// goes, whatever room the card has: 30 s where the card's memory is the
+/// PC's (`Host::shares_memory`), else the card's rules (`None`). The card's
+/// room keeps idle copies for 10 minutes ([`crate::host::vram_keep`]); on a
+/// card that shares the PC's memory that room is RAM the rest of the process
+/// needs. Laptop (Radeon 8060S, 32 GB, Series S, -LowMemory, performance
+/// mode): peak RAM 20.8 GB against 22.2, no memory-pressure warning against
+/// one, 63.2 ms a frame against 67.6, longest frame 0.9 s against 1.3 (runs
+/// lap-awake0-idle30, lap-base3; Whisper mode: 19.6 against 22.8 GB). The
+/// floral shirt's race shows with and without it.
+/// `VICTORY_TEXTURE_IDLE_S=<seconds>` sets it on any card; 0: the card's rules.
+#[cfg(windows)]
+fn shared_idle_ms() -> Option<u64> {
+    static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        let set = std::env::var("VICTORY_TEXTURE_IDLE_S").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let shared = crate::host::host().is_some_and(|h| h.shares_memory());
+        let ms = match set {
+            Some(0) => None,
+            Some(s) => Some(s * 1000),
+            None => shared.then_some(30_000),
+        };
+        tracing::info!(idle_ms = ?ms, "idle host copies of textures go after this, whatever room the card has");
+        ms
+    })
+}
+
 /// Lets go of the host copies of textures the title fills that nothing
 /// names any more: placed textures were never released (one host texture
 /// per address and description ever viewed: 18,639 of them, 2.5 GB, after
@@ -2069,31 +2096,6 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 /// Every caller uses it at once, within the title's call.
 /// Called before a submission starts, by the thread that submits.
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
-/// How long a host copy of a texture the title fills stays idle before it
-/// goes where the card's memory is the PC's (`Host::shares_memory`): the
-/// card's room keeps idle copies for 10 minutes ([`crate::host::vram_keep`]),
-/// and on such a card that room is RAM the rest of the process needs (the
-/// 32 GB laptop the -LowMemory settings are for).
-/// `VICTORY_TEXTURE_IDLE_S=<seconds>` sets it on any card; unset or 0: the
-/// card's rules (`None`).
-/// shortcut: not on by itself where the card shares the PC's memory: at 30 s
-/// (Series S on a 7900 XTX) the card held 6.4 GB at 300 s against ~7.7, and
-/// one run of two had neon blocks on the floral shirt (runs sidle30,
-/// sidle30b; the race shows in about one run in four without it too). To be
-/// measured on the shared-memory laptop.
-#[cfg(windows)]
-fn shared_idle_ms() -> Option<u64> {
-    static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    *MS.get_or_init(|| {
-        let set = std::env::var("VICTORY_TEXTURE_IDLE_S").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        // (Said in the log either way, for runs on such a card.)
-        let _ = crate::host::host().map(|h| h.shares_memory());
-        let ms = set.filter(|&s| s > 0).map(|s| s * 1000);
-        tracing::info!(idle_ms = ?ms, "idle host copies of textures go after this, whatever room the card has");
-        ms
-    })
-}
-
 #[cfg(windows)]
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
