@@ -1639,10 +1639,23 @@ pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
 
 /// A fingerprint of the title memory `[at, at + len)`, never 0: of all of
 /// it up to 48 KiB, else of 16 KiB at its start, its middle and its end
-/// (a texture streams in whole mips; the small ones lie first). Read
-/// through the kernel, so pages not there count as zeros.
+/// (a texture streams in whole mips; the small ones lie first), and of the
+/// first 256 bytes of every 64 KiB block between. Read through the kernel,
+/// so pages not there count as zeros.
+///
+/// The blocks: textures picked by index whose pages the title fills through
+/// other views of them are found changed only by this look, and with the
+/// three windows alone a block filled after the upload outside them stayed
+/// zeros on the card for good (ragged black patches on a grey shirt and a
+/// seat cushion, laptop runs lap-awake1-idle30, lap-wait0-b: 921,600-byte
+/// textures all of whose 15 blocks the title shows at other addresses too).
+/// `VICTORY_RECHECK_BLOCKS=0`: the three windows alone, as before.
 pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
     const WINDOW: usize = 16 << 10;
+    const BLOCK: usize = 64 << 10;
+    const SAMPLE: usize = 256;
+    static BLOCKS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let blocks = *BLOCKS.get_or_init(|| std::env::var_os("VICTORY_RECHECK_BLOCKS").is_none_or(|v| v != "0"));
     thread_local! {
         static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
@@ -1662,6 +1675,13 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
             take(0, WINDOW);
             take((len / 2) & !0xfff, WINDOW);
             take(len - WINDOW, WINDOW);
+            if blocks {
+                // Block starts of the title's memory, not of the texture's.
+                let first = (at as usize + WINDOW).next_multiple_of(BLOCK) - at as usize;
+                for from in (first..len - WINDOW).step_by(BLOCK) {
+                    take(from, SAMPLE.min(len - from));
+                }
+            }
         }
     });
     let first = (print as u64 ^ (print >> 64) as u64).to_le_bytes();
@@ -2028,6 +2048,22 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
 #[cfg(test)]
 mod title_memory_tests {
     use super::with_title;
+
+    /// A block filled after the look, outside the start, middle and end
+    /// windows, changes the fingerprint; the same bytes give the same one.
+    #[test]
+    fn a_block_filled_between_the_windows_changes_the_fingerprint() {
+        const BLOCK: usize = 64 << 10;
+        let mut memory = vec![0u8; 20 * BLOCK];
+        let base = memory.as_ptr() as usize;
+        let at = base.next_multiple_of(BLOCK);
+        let len = 15 * BLOCK;
+        let before = super::fingerprint(at as u64, len as u64);
+        assert_eq!(before, super::fingerprint(at as u64, len as u64));
+        // The third block: past the first window, before the middle one.
+        memory[at - base + 3 * BLOCK] = 0x5a;
+        assert_ne!(before, super::fingerprint(at as u64, len as u64));
+    }
 
     /// Title memory whose tail is reserved and not committed reads through
     /// the copy as its bytes and then zeros, without a fault; so does
