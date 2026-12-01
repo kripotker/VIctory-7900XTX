@@ -51,12 +51,31 @@ use std::time::{Duration, Instant};
 
 use super::This;
 
+/// What the line stood at while nothing in it was free to run, by the oldest
+/// queue head's kind ([`Work::kind`]; 3: a present behind waits), in
+/// microseconds: since the start, and since the last [`take_frame_blocked`].
+static BLOCKED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static FRAME_BLOCKED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// The kind the last look found nothing free behind.
+static BLOCKING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// [`FRAME_BLOCKED`] in milliseconds, emptied: what the line stood at in
+/// the frame now ending (fences, memory values, list recordings, other).
+pub(crate) fn take_frame_blocked() -> [f64; 4] {
+    std::array::from_fn(|i| FRAME_BLOCKED[i].swap(0, Relaxed) as f64 / 1e3)
+}
+
 /// One thing in the line: what it stands at, if it does, and what it does.
 pub(super) trait Work: Send {
     /// What has to be met before it goes.
     type Ask;
     fn ask(&self) -> Option<Self::Ask>;
     fn met(ask: &Self::Ask) -> bool;
+    /// What kind of thing `ask` stands at, for [`BLOCKED`]: 0 a fence, 1 a
+    /// value in memory, 2 list recordings not done.
+    fn kind(_: &Self::Ask) -> usize {
+        0
+    }
     /// Whether it is a present: everything before it goes first, met or not.
     fn shows(&self) -> bool;
     /// Whether it is a submission.
@@ -219,7 +238,8 @@ impl<W: Work> Lane<W> {
         }
     }
 
-    /// Looks at the line for as long as the process runs.
+    /// Looks at the line for as long as the process runs. (Time standing at
+    /// entries nothing frees is counted in [`BLOCKED`].)
     fn serve(&self) -> ! {
         loop {
             let (asked, limit) = {
@@ -230,9 +250,14 @@ impl<W: Work> Lane<W> {
                     } else {
                         // It stands at something the CPU may write without
                         // a call of ours.
+                        let began = Instant::now();
                         let (back, out) =
                             self.work.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
                         state = back;
+                        let us = began.elapsed().as_micros() as u64;
+                        let kind = BLOCKING.load(Relaxed).min(3);
+                        BLOCKED[kind].fetch_add(us, Relaxed);
+                        FRAME_BLOCKED[kind].fetch_add(us, Relaxed);
                         if out.timed_out() {
                             break;
                         }
@@ -291,6 +316,7 @@ impl<W: Work> Lane<W> {
         let (number, forced) = match ready {
             Some(head) => (head.0, false),
             None => {
+                BLOCKING.store(heads[0].2.as_ref().map_or(3, W::kind), Relaxed);
                 // Nothing is free to run. With a present in the line the
                 // oldest goes on regardless: a wait is not kept across
                 // frames (`super::present`). (Not while there is work whose
@@ -451,6 +477,14 @@ impl Work for Job {
             &Ask::Wait(fence, value) => crate::fence::completed(fence as This) >= value,
             Ask::Value(wait) => super::value_met(wait),
             Ask::Lists(recordings) => recordings.iter().all(|r| r.done()),
+        }
+    }
+
+    fn kind(ask: &Ask) -> usize {
+        match ask {
+            Ask::Wait(..) => 0,
+            Ask::Value(_) => 1,
+            Ask::Lists(_) => 2,
         }
     }
 

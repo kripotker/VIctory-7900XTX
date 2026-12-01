@@ -136,12 +136,37 @@ pub(crate) fn frame_times() {
     if last != 0 && now - last > 300_000 {
         tracing::warn!(ms = (now - last) / 1000, "a long frame");
     }
+    // What the line of submissions stood at in this frame (`queue::behind`):
+    // a frame over 100 ms says whether it waited for fences, memory values or
+    // list recordings of ours.
+    let [fences, values, lists, other] = crate::queue::take_frame_blocked();
+    if last != 0 && now - last > 100_000 {
+        tracing::info!(
+            ms = (now - last) / 1000,
+            fences = format_args!("{fences:.1}"),
+            values = format_args!("{values:.1}"),
+            lists = format_args!("{lists:.1}"),
+            other = format_args!("{other:.1}"),
+            "a frame over 100 ms: the line of submissions stood waiting for (ms)"
+        );
+    }
     static OUT: std::sync::LazyLock<Option<std::sync::Mutex<(std::io::BufWriter<std::fs::File>, u32)>>> =
         std::sync::LazyLock::new(|| {
             let path = std::env::var_os("VICTORY_FRAME_TIMES")?;
             Some(std::sync::Mutex::new((std::io::BufWriter::new(std::fs::File::create(path).ok()?), 0)))
         });
     let Some(out) = OUT.as_ref() else { return };
+    // On the performance counter's clock (microseconds), which the loader's
+    // sampling profile (`VICTORY_PROFILE_TRACE`) keeps too: a spike's frame
+    // and the samples taken in it line up.
+    let mut ticks = 0i64;
+    let mut hz = 0i64;
+    // SAFETY: two plain queries into locals.
+    unsafe {
+        windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut ticks);
+        windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut hz);
+    }
+    let now = (ticks as u128 * 1_000_000 / hz.max(1) as u128) as u64;
     let mut out = out.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let _ = writeln!(out.0, "{now}");
     out.1 += 1;

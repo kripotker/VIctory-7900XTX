@@ -5295,6 +5295,8 @@ fn make_buffer_copy(start: u64, len: u64) -> Option<Arc<Shadow>> {
         return Some(Arc::new(Shadow::placed(placed, start, len, false)));
     }
     let (buffer, data) = host()?.shared_buffer(size)?;
+    #[cfg(feature = "diagnostics")]
+    copy_sizes::made(len, size);
     crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", start));
     // A big one, with `cards`: shaders get a buffer in the card's own
     // memory, and the one just made is the CPU's side.
@@ -5595,42 +5597,42 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
         }
     };
-    // The window is there already (nearly always): readers share the lock.
-    if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
+    // The window this ask takes, if one is there (`None`: a tail to make).
+    // Looked for under the read lock whatever the kind of ask: with tails or
+    // a finer grid every ask took the write lock here, and in the frames over
+    // 100 ms the list threads stood 27 ms a frame waiting for it, behind each
+    // other and behind the kernel's answer a new tail asks for (run spkl1).
+    let chosen = {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(shadow) = map.get(&named) {
+        let chosen = if unsized_ask && tails() {
+            // (Without the kernel: the window there, if any, is taken as is.)
+            let reach = tail_reach(address, cell + WINDOW, |_| false);
+            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+            longest_tail(there, address, end, reach)
+        } else if any && fine() && !unsized_ask {
+            // The windows that begin in the ask's cell at or below the ask (one
+            // that begins in a cell below and reaches this far is passed over:
+            // the ask then makes its own).
+            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+            Some(holder(there, address, end).unwrap_or(named))
+        } else {
+            Some(named)
+        };
+        // The window is there already (nearly always): readers share the lock.
+        if let Some(shadow) = chosen.and_then(|key| map.get(&key)) {
             note(shadow);
             return Some(shadow.clone());
         }
-    }
-    let map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-    let (start, len) = if unsized_ask && tails() {
-        let cell_end = cell + WINDOW;
-        // (Without the kernel: the window there, if any, is taken as is.)
-        let reach = tail_reach(address, cell_end, |_| false);
-        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-        longest_tail(there, address, end, reach).unwrap_or_else(|| {
-            let (start, _) = tail_of(address, end);
-            (start, tail_reach(address, cell_end, |at| crate::texture::committed(at as *const u8, 1)) - start)
-        })
-    } else if any && fine() && !unsized_ask {
-        // The windows that begin in the ask's cell at or below the ask (one
-        // that begins in a cell below and reaches this far is passed over:
-        // the ask then makes its own).
-        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-        holder(there, address, end).unwrap_or(named)
-    } else {
-        named
+        chosen
     };
-    if let Some(shadow) = map.get(&(start, len)) {
-        note(shadow);
-        return Some(shadow.clone());
-    }
+    let (start, len) = chosen.unwrap_or_else(|| {
+        let (start, _) = tail_of(address, end);
+        (start, tail_reach(address, cell + WINDOW, |at| crate::texture::committed(at as *const u8, 1)) - start)
+    });
     // Made outside the lock (the driver opens a heap or makes a buffer, ~1 ms):
     // under it, the heap pass's threads made their windows one at a time (a
     // first pass of 5 s as the opening loaded, Series X, runs xb1-xb3).
     let let_go = IN_PLACE_GONE.load(Ordering::Acquire);
-    drop(map);
     let mut made = make_window(start, len)?;
     let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
     if let Some(shadow) = map.get(&(start, len)) {
@@ -6033,4 +6035,36 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+/// Diagnostics: title buffers copied into buffers of ours, by size: how many,
+/// the bytes asked for and the bytes made (rounded up to 64 KiB), so that what
+/// the rounding costs shows.
+#[cfg(feature = "diagnostics")]
+mod copy_sizes {
+    use std::sync::Mutex;
+
+    const EDGES: [u64; 6] = [4 << 10, 16 << 10, 64 << 10, 256 << 10, 1 << 20, u64::MAX];
+    static SIZES: Mutex<[[u64; 3]; 6]> = Mutex::new([[0; 3]; 6]);
+
+    pub(super) fn made(len: u64, size: u64) {
+        let line = {
+            let mut s = SIZES.lock().unwrap_or_else(|e| e.into_inner());
+            let at = EDGES.iter().position(|&e| len < e).unwrap_or(5);
+            s[at][0] += 1;
+            s[at][1] += len;
+            s[at][2] += size;
+            let n: u64 = s.iter().map(|b| b[0]).sum();
+            n.is_multiple_of(1000).then(|| {
+                s.iter()
+                    .zip(["<4K", "<16K", "<64K", "<256K", "<1M", ">=1M"])
+                    .map(|(b, name)| format!("{name} {} ({} MB asked, {} MB made)", b[0], b[1] >> 20, b[2] >> 20))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+        };
+        if let Some(line) = line {
+            tracing::info!("title buffers copied into buffers of ours since the start, by size: {line}");
+        }
+    }
 }

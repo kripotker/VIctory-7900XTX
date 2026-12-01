@@ -37,6 +37,181 @@ pub fn dump_stacks_on_schedule() {
     });
 }
 
+/// `VICTORY_PROFILE=<part of a thread's name>`: a sampling profile of the
+/// threads so named (looked for again every second), every 2 ms, printed to
+/// stderr every 60 s as `module+rva:samples` of every return address in the
+/// sampled stacks (each counted once per sample: time in or under it) and
+/// of the innermost one, and of the innermost in the executable (what of
+/// ours called into the system or the driver). `VICTORY_PROFILE_FROM=<s>`:
+/// samples from that many seconds on (0). `VICTORY_PROFILE_TRACE=<file>`:
+/// every sample too, a line each: the performance counter's microseconds (the
+/// clock of `VICTORY_FRAME_TIMES`), the thread, the innermost frame's module
+/// if not ours, then our frames' rvas from the innermost, so that a long
+/// frame's samples can be told from the others'. For the scratchpad's
+/// symbolizer; unset: nothing.
+/// Each sample suspends the thread for its unwinding (tens of microseconds).
+pub fn profile_on_request() {
+    let Ok(wanted) = std::env::var("VICTORY_PROFILE") else {
+        return;
+    };
+    std::thread::spawn(move || profile(&wanted));
+}
+
+/// `VICTORY_THREAD_TIMES=<from>,<to>` (seconds from now): every thread's
+/// processor time between the two moments, busiest first, with its name and
+/// start, to stderr: which threads hold the frame up.
+pub fn thread_times_on_request() {
+    let Ok(list) = std::env::var("VICTORY_THREAD_TIMES") else {
+        return;
+    };
+    let times = schedule(&list);
+    let (Some(&from), Some(&to)) = (times.first(), times.last()) else {
+        return;
+    };
+    let start = std::time::Instant::now();
+    std::thread::spawn(move || {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::GetThreadTimes;
+        let busy = |thread: HANDLE| {
+            let mut t = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
+            // SAFETY: four FILETIMEs for the thread's times.
+            if unsafe { GetThreadTimes(thread, &mut t[0], &mut t[1], &mut t[2], &mut t[3]) } == 0 {
+                return 0u64;
+            }
+            let ft = |f: &FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
+            ft(&t[2]) + ft(&t[3])
+        };
+        std::thread::sleep(from.saturating_sub(start.elapsed()));
+        let mut threads: Vec<(u32, HANDLE, u64)> = Vec::new();
+        for id in other_threads() {
+            // SAFETY: opens a thread of our own process.
+            let thread = unsafe { OpenThread(THREAD_QUERY_INFORMATION, 0, id) };
+            if !thread.is_null() {
+                threads.push((id, thread, busy(thread)));
+            }
+        }
+        let began = std::time::Instant::now();
+        std::thread::sleep(to.saturating_sub(start.elapsed()));
+        let secs = began.elapsed().as_secs_f64();
+        let mut rows: Vec<(f64, String)> = threads
+            .iter()
+            .map(|&(id, thread, before)| {
+                let used = busy(thread).saturating_sub(before) as f64 / 1e7;
+                (used / secs * 100.0, format!("{id} \"{}\" start {}", name_of(thread), locate(start_of(thread))))
+            })
+            .collect();
+        rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let total: f64 = rows.iter().map(|r| r.0).sum();
+        eprintln!("VIctory thread times over {secs:.0} s: {total:.0}% of one core in all, busiest first:");
+        for (pct, who) in rows.iter().filter(|r| r.0 >= 1.0) {
+            eprintln!("VIctory thread time {pct:5.1}% {who}");
+        }
+        for (_, thread, _) in threads {
+            // SAFETY: opened above.
+            unsafe { CloseHandle(thread) };
+        }
+    });
+}
+
+fn profile(wanted: &str) {
+    use std::collections::HashMap;
+    let mut threads: Vec<(u32, HANDLE)> = Vec::new();
+    let (mut under, mut inner, mut ours): (HashMap<u64, u32>, HashMap<u64, u32>, HashMap<u64, u32>) = Default::default();
+    let from = std::time::Duration::from_secs(std::env::var("VICTORY_PROFILE_FROM").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    let exe = {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        // SAFETY: the executable's own handle.
+        unsafe { GetModuleHandleW(std::ptr::null()) as u64 }
+    };
+    let mut samples = 0u64;
+    let started = std::time::Instant::now();
+    let (mut looked, mut printed) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+    let mut seen: Vec<u64> = Vec::with_capacity(MAX_FRAMES);
+    let mut trace = std::env::var_os("VICTORY_PROFILE_TRACE")
+        .and_then(|path| std::fs::File::create(path).ok())
+        .map(|f| std::io::BufWriter::with_capacity(1 << 20, f));
+    let hz = {
+        let mut hz = 0i64;
+        // SAFETY: a plain query into a local.
+        unsafe { windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut hz) };
+        hz.max(1) as u128
+    };
+    loop {
+        let now = started.elapsed();
+        if now >= looked {
+            looked = now + std::time::Duration::from_secs(1);
+            for id in other_threads() {
+                if threads.iter().any(|t| t.0 == id) {
+                    continue;
+                }
+                // SAFETY: opens a thread of our own process.
+                let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, id) };
+                if thread.is_null() {
+                    continue;
+                }
+                // By its name, or by where it started (`module+rva`).
+                if name_of(thread).contains(wanted) || locate(start_of(thread)).contains(wanted) {
+                    threads.push((id, thread));
+                } else {
+                    // SAFETY: we opened it.
+                    unsafe { CloseHandle(thread) };
+                }
+            }
+        }
+        for &(id, thread) in threads.iter().filter(|_| now >= from) {
+            let (frames, _) = frames_of(thread);
+            let Some(&first) = frames.first() else { continue };
+            if let Some(out) = trace.as_mut() {
+                use std::io::Write;
+                let mut ticks = 0i64;
+                // SAFETY: a plain query into a local.
+                unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut ticks) };
+                let us = ticks as u128 * 1_000_000 / hz;
+                let outside = if first.wrapping_sub(exe) < 1 << 30 {
+                    "-".to_owned()
+                } else {
+                    let at = locate(first as usize);
+                    at.split('+').next().unwrap_or("?").to_owned()
+                };
+                let _ = write!(out, "{us} {id} {outside}");
+                for pc in frames.iter().filter(|&&pc| pc.wrapping_sub(exe) < 1 << 30).take(24) {
+                    let _ = write!(out, " {:x}", pc - exe);
+                }
+                let _ = writeln!(out);
+            }
+            samples += 1;
+            *inner.entry(first).or_default() += 1;
+            // (Within 1 GiB of the image base: the executable.)
+            if let Some(&own) = frames.iter().find(|&&pc| pc.wrapping_sub(exe) < 1 << 30) {
+                *ours.entry(own).or_default() += 1;
+            }
+            seen.clear();
+            for &pc in &frames {
+                if !seen.contains(&pc) {
+                    seen.push(pc);
+                    *under.entry(pc).or_default() += 1;
+                }
+            }
+        }
+        if now >= printed + std::time::Duration::from_secs(60) {
+            printed = now;
+            if let Some(out) = trace.as_mut() {
+                use std::io::Write;
+                let _ = out.flush();
+            }
+            let text = |map: &HashMap<u64, u32>| {
+                let mut all: Vec<_> = map.iter().filter(|e| *e.1 as u64 * 1000 >= samples).collect();
+                all.sort_by_key(|e| std::cmp::Reverse(*e.1));
+                all.iter().map(|(pc, n)| format!("{}:{n}", locate(**pc as usize))).collect::<Vec<_>>().join(" ")
+            };
+            eprintln!("VIctory profile of \"{wanted}\" ({} threads), {samples} samples since the start; under: {}", threads.len(), text(&under));
+            eprintln!("VIctory profile of \"{wanted}\", innermost: {}", text(&inner));
+            eprintln!("VIctory profile of \"{wanted}\", innermost of ours: {}", text(&ours));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
 /// The times in a `VICTORY_STACKS` list (seconds, comma-separated), in
 /// order. Negative times are now; times no `Duration` holds (`inf`, `NaN`,
 /// `1e20`) are left out instead of panicking the dump thread.
