@@ -124,9 +124,33 @@ impl Target {
     pub(crate) fn owner(&self) -> usize { self.ticket.owner }
 }
 
+/// Read-back buffers of copies done with, by size, for the next copies of
+/// that size: at the boat about 380 copies a second, each of which made and
+/// freed a buffer of its own (a driver allocation each way). A [`Back`] is
+/// dropped with its list's deferred work, once the list has run or if it
+/// never was submitted, so the card is done with its buffer.
+static SPARE: Mutex<Vec<(u64, ID3D12Resource)>> = Mutex::new(Vec::new());
+const SPARE_MAX: usize = 64;
+
+fn spare(size: u64) -> Option<ID3D12Resource> {
+    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    let at = spare.iter().position(|&(s, _)| s == size)?;
+    Some(spare.swap_remove(at).1)
+}
+
+impl Drop for Back {
+    fn drop(&mut self) {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.len() < SPARE_MAX {
+            spare.push((self.size, self.buffer.clone()));
+        }
+    }
+}
+
 /// The readback resources and the allocation the pixels belong to.
 pub(crate) struct Back {
     buffer: ID3D12Resource,
+    size: u64,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
     mips: u32,
@@ -177,7 +201,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
             .checked_mul(u64::from(format.Depth))?;
         total = total.max(footprint.Offset.checked_add(pitched)?);
     }
-    let buffer = host.read_back_buffer(total)?;
+    let buffer = spare(total).or_else(|| host.read_back_buffer(total))?;
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -194,7 +218,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         // SAFETY: an open list; the texture is in the copy-source state.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
-    Some(Back { buffer, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
+    Some(Back { buffer, size: total, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
 }
 
 /// Once the list has run, tile its texels back into the same title allocation.
