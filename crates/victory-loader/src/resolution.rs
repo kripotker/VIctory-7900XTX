@@ -1,5 +1,6 @@
 //! The title's output size and render scale (`VICTORY_OUTPUT`,
-//! `VICTORY_RENDER_SCALE`, `VICTORY_FFX_SCALE`, `VICTORY_UPSCALER`; each off
+//! `VICTORY_RENDER_SCALE`, `VICTORY_FFX_SCALE`, `VICTORY_UPSCALER`, and
+//! Series S's texture streaming pool `VICTORY_SERIES_S_STREAM_MB`; each off
 //! without it): places
 //! in the title's code changed at load, each compared byte for byte first
 //! and left alone, said so, if it differs (another build of the title).
@@ -39,6 +40,22 @@
 //!   `kind` (pull request #53): 6 the title's own, 7 FidelityFX.
 
 use crate::frame_rate::Patched;
+
+/// `VICTORY_SERIES_S_STREAM_MB=<MiB>`, 1024 to 3977: the physical pages of
+/// the texture streamer's pool on Series S ([`STREAM_POOL_S`]). `None` if
+/// unset or out of range (said why).
+pub fn asked_stream_pool() -> Option<u32> {
+    let spec = std::env::var("VICTORY_SERIES_S_STREAM_MB").ok()?;
+    let mb = parse_stream_mb(&spec);
+    if mb.is_none() {
+        eprintln!("VIctory: VICTORY_SERIES_S_STREAM_MB={spec}: expected 1024 to 3977");
+    }
+    mb
+}
+
+pub fn parse_stream_mb(spec: &str) -> Option<u32> {
+    spec.trim().parse::<u32>().ok().filter(|mb| (1024..=3977).contains(mb))
+}
 
 /// Sizes the title has a display mode for (its own list, +0x615c0c0).
 pub const MODES: [(u32, u32); 5] = [(1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160)];
@@ -182,6 +199,23 @@ pub const TRANSIENT_BLOCKS_X: [u8; 5] = [0xb8, 0x60, 0x2c, 0x00, 0x00];
 /// Whether `scale` needs more than Series S's budgets.
 pub fn needs_larger_budgets(scale: f32) -> bool {
     scale > 2.0 / 3.0 + 1e-3
+}
+
+/// The texture streamer's pool of physical pages (+0x142479690 sets the
+/// streaming budgets by console; the pool's size goes to +0x149c3e060, which
+/// +0x145c4ceb0 hands to +0x141e6c110: all its pages allocated and mapped at
+/// once, a tiled range four times as large reserved): `mov r9d, 0f8900000h`,
+/// 3977 MiB on Series S (6236 on Series X). Read for nothing else there.
+/// At 2560 (run spool25, boat scene): RAM taken 9.3 GB against 12.4 and 13.9
+/// (neon1, plazy0), the card's 8.0 GB against 9.4 and 9.7; textures looked
+/// the same; 21.9 fps against 23.6 and 26.0, one run each.
+pub const STREAM_POOL_S: Site = Site { at: 0x24796d3, what: "Series S's texture streaming pool", bytes: &[0x41, 0xb9, 0x00, 0x00, 0x90, 0xf8] };
+
+/// What goes at [`STREAM_POOL_S`] for `mb` MiB.
+pub fn stream_pool_code(mb: u32) -> Vec<u8> {
+    let mut c = vec![0x41, 0xb9];
+    c.extend((mb << 20).to_le_bytes());
+    c
 }
 
 /// FidelityFX's render size method, +0x28ef680, and its padding: the scale
@@ -339,6 +373,9 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     if let Some(s) = asked_ffx_scale() {
         asked.push((&FFX_SCALE, ffx_scale_code(s), format!("{s}")));
     }
+    if let Some(mb) = asked_stream_pool() {
+        asked.push((&STREAM_POOL_S, stream_pool_code(mb), format!("{mb} MiB")));
+    }
     if let Some(kind) = asked_upscaler() {
         asked.push((&PICKER, picker_code(kind), format!("returns {kind}")));
     }
@@ -445,6 +482,15 @@ mod tests {
         assert_eq!(TARGET_POOL_S.bytes, (1277u64 << 20).to_le_bytes());
         assert_eq!(TARGET_POOL_X.len(), TARGET_POOL_S.bytes.len());
         assert_eq!(TRANSIENT_BLOCKS_X.len(), TRANSIENT_BLOCKS_S.bytes.len());
+    }
+
+    #[test]
+    fn the_stream_pool_code() {
+        assert_eq!(stream_pool_code(3977), STREAM_POOL_S.bytes);
+        assert_eq!(stream_pool_code(2560), [0x41, 0xb9, 0x00, 0x00, 0x00, 0xa0]);
+        assert_eq!(parse_stream_mb("2560"), Some(2560));
+        assert_eq!(parse_stream_mb("4000"), None);
+        assert_eq!(parse_stream_mb("512"), None);
     }
 
     #[test]
