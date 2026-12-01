@@ -515,6 +515,10 @@ struct Physical {
     /// Placeholders that are some view's own, left by its unmapping: address
     /// and length. The title may have joined one with others since.
     holes: HashMap<usize, usize>,
+    /// Views the GPU's page mappings took away and the system has not
+    /// ([`retire`]): told to everyone as gone, unmapped once their range
+    /// changes again ([`flush_stale`]).
+    stale: BTreeMap<usize, (usize, Slice)>,
 }
 
 impl Physical {
@@ -1300,7 +1304,11 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
     let _changing = victory_gpu::title_memory_remapping();
     let changing = std::time::Instant::now();
-    unmap(&mut physical, to, len);
+    if from == 0 && lazy_unmap() {
+        retire(&mut physical, to, len);
+    } else {
+        unmap(&mut physical, to, len);
+    }
     ALIAS_PHASES.with(|p| {
         let mut sum = p.get();
         for (s, d) in sum.iter_mut().zip([tabled - began, changing - tabled, changing.elapsed()]) {
@@ -1349,6 +1357,86 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
 fn alias_runs() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_ALIAS_RUNS").is_none_or(|v| v != "0"));
     *ON
+}
+
+/// Whether the GPU's page mappings that unmap leave the views to [`retire`]
+/// (`VICTORY_LAZY_UNMAP=1`; unset: unmapped at once). The frame waits for
+/// those mappings, and their system calls were most of their time, at about
+/// 0.1 ms a page: each waits for the lock our guards' protection changes
+/// take too ([`side_by_side`]). Many batches only unmap. Series S boat scene,
+/// back to back (runs plazy1, plazy0): slow batches 26 (2.4 s) against 43
+/// (4.1 s), longest frame 543 ms against 774, 26.0 fps both; but RAM taken
+/// 14.8 GB against 13.9 and working set 20.8 against 17.0 (the old pages stay
+/// mapped). shortcut: off by default until a laptop pair says what it costs
+/// in RAM there.
+fn lazy_unmap() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LAZY.with(|t| t.get()) {
+        return on;
+    }
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_LAZY_UNMAP").is_some_and(|v| v == "1"));
+    *ON
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LAZY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Takes the views wholly inside `[base, base + len)` away for everyone but
+/// the system: what is noted of them goes and the GPU side is told, as in
+/// [`unmap`], and they wait in [`Physical::stale`]. shortcut: the old pages
+/// stay readable at the addresses until they change again; on the console
+/// they would fault, and nothing reads them (the title has let them go). With
+/// a view reaching out of the range, all of it is unmapped at once.
+fn retire(physical: &mut Physical, base: usize, len: usize) {
+    let end = base + len;
+    let reaching = physical
+        .views
+        .range(..=base)
+        .next_back()
+        .is_some_and(|(at, (size, _))| *at < base && at + size > base)
+        || physical.views.range(base..end).any(|(at, (size, _))| at + size > end);
+    if reaching {
+        unmap(physical, base, len);
+        return;
+    }
+    let inside: Vec<usize> = physical.views.range(base..end).map(|(at, _)| *at).collect();
+    for at in inside {
+        let Some((size, slice)) = physical.views.remove(&at) else {
+            continue;
+        };
+        shown_mut().forget(at, size, &slice);
+        let told = std::time::Instant::now();
+        victory_gpu::title_memory_unmapping(at, size);
+        alias_phase(3, told.elapsed());
+        physical.stale.insert(at, (size, slice));
+    }
+}
+
+/// Unmaps the stale views ([`retire`]) that `[base, base + len)` touches,
+/// whole: the system's placeholders are back where they were.
+fn flush_stale(physical: &mut Physical, base: usize, len: usize) {
+    if physical.stale.is_empty() {
+        return;
+    }
+    let end = base + len;
+    let first = physical.stale.range(..=base).next_back().filter(|(at, (size, _))| *at + size > base).map(|(at, _)| *at);
+    let hit: Vec<usize> = first.into_iter().chain(physical.stale.range(base + 1..end).map(|(at, _)| *at)).collect();
+    for at in hit {
+        let Some((size, _)) = physical.stale.remove(&at) else {
+            continue;
+        };
+        let calling = std::time::Instant::now();
+        // SAFETY: a view we mapped; it becomes a placeholder again.
+        let gone = counted(Call::Unmap, || unsafe {
+            UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut c_void }, MEM_PRESERVE_PLACEHOLDER)
+        });
+        alias_phase(4, calling.elapsed());
+        if gone != 0 {
+            physical.holes.insert(at, size);
+        }
+    }
 }
 
 /// Joins the placeholders that make up `[base, base + len)` into one (they
@@ -1455,7 +1543,7 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
         let _changing = victory_gpu::title_memory_remapping();
         drop(waiting);
         let _changing_now = victory_gpu::timeline::span("page mappings: a group changed");
-        ok &= change(&mut physical, ops);
+        ok &= change(&mut physical, ops, lazy_unmap());
     }
     ok
 }
@@ -1493,7 +1581,7 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
             costed.pages = Some(ops.len());
         }
         let _changing = victory_gpu::title_memory_remapping();
-        ok &= change(&mut physical, ops);
+        ok &= change(&mut physical, ops, false);
     }
     ok
 }
@@ -1637,8 +1725,20 @@ impl Op {
 /// the pages goes, then the system calls, then what is there now is noted.
 /// With [`PHYSICAL`] and the change of mapping (`title_memory_remapping`)
 /// held.
-fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
+fn change(physical: &mut Physical, mut ops: Vec<Op>, lazy: bool) -> bool {
     for op in &mut ops {
+        // A view of this page alone left by an earlier unmapping: the system
+        // call is this op's; else one reaching here goes first.
+        if physical.stale.get(&op.at).is_some_and(|v| v.0 == PAGE) {
+            if op.slice.is_none() {
+                // Gone for everyone already.
+                continue;
+            }
+            physical.stale.remove(&op.at);
+            (op.had, op.own) = (true, lean());
+            continue;
+        }
+        flush_stale(physical, op.at, PAGE);
         let there = physical
             .views
             .range(..=op.at)
@@ -1646,6 +1746,15 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             .filter(|(base, view)| op.at < **base + view.0)
             .map(|(base, view)| (*base, view.0));
         match there {
+            Some((base, PAGE)) if base == op.at && lazy && op.slice.is_none() => {
+                // As in `retire`.
+                if let Some((size, slice)) = physical.views.remove(&op.at) {
+                    shown_mut().forget(op.at, size, &slice);
+                    victory_gpu::title_memory_unmapping(op.at, PAGE);
+                    physical.stale.insert(op.at, (size, slice));
+                }
+                continue;
+            }
             Some((base, PAGE)) if base == op.at => {
                 if let Some((size, slice)) = physical.views.remove(&op.at) {
                     shown_mut().forget(op.at, size, &slice);
@@ -1960,6 +2069,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
     if len == 0 {
         return;
     }
+    flush_stale(physical, base, len);
     let end = base + len;
     // Views do not overlap: the one holding `base`, then those starting
     // inside (the GPU's page mappings make one view per page).
@@ -2096,6 +2206,21 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
     moved.into()
 }
 
+/// Bytes of the reservation that begins at `base`.
+fn reservation_len(base: usize) -> usize {
+    let mut at = base;
+    loop {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let got = unsafe { VirtualQueryEx(GetCurrentProcess(), at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        if got == 0 || info.AllocationBase as usize != base || info.RegionSize == 0 {
+            return at - base;
+        }
+        at = info.BaseAddress as usize + info.RegionSize;
+    }
+}
+
 /// The title's own `VirtualFree`. What the GPU side noted of the memory goes
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
@@ -2103,6 +2228,15 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         victory_gpu::title_memory_freed(address as usize, size);
+    }
+    // Views left to unmap there ([`retire`]) go first: the system frees or
+    // joins nothing a view is in.
+    {
+        let mut physical = physical();
+        if !physical.stale.is_empty() {
+            let len = if size != 0 { size } else { reservation_len(address as usize) };
+            flush_stale(&mut physical, address as usize, len);
+        }
     }
     // SAFETY: the title's own arguments.
     unsafe { VirtualFree(address, size, kind) }
@@ -2314,6 +2448,8 @@ mod tests {
 
     #[test]
     fn physical_pages_map_alias_and_unmap() {
+        // Unmapped at once (the lazy way: `freed_pages_stay_mapped_until_their_address_changes`).
+        TEST_LAZY.with(|t| t.set(Some(false)));
         let mut pages = [0usize; 3];
         let mut n = 3;
         assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
@@ -2548,10 +2684,57 @@ mod tests {
         // SAFETY: placeholders of ours, nothing mapped in them.
         unsafe { VirtualFree(at(0), 4 * PAGE, MEM_RELEASE | 1 /* MEM_COALESCE_PLACEHOLDERS */) };
         assert_eq!(XMemMapPhysicalPages(at(0), 4, pages.as_ptr()), at(0));
+        TEST_LAZY.with(|t| t.set(Some(false)));
         assert!(map_aliases(&[(a as u64, 0, (2 * N * PAGE) as u64)]));
         assert!((0..2 * N).all(|k| query(at(k)).host.State == MEM_RESERVE));
         assert!(physical().views.range(a..a + 2 * N * PAGE).next().is_none());
         assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
+    }
+
+    /// A page the GPU's mappings unmap stays mapped for the system alone until
+    /// its address changes again: then the new page shows, on both paths.
+    #[test]
+    fn freed_pages_stay_mapped_until_their_address_changes() {
+        TEST_LAZY.with(|t| t.set(Some(true)));
+        let pages = allocate(2);
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE) as usize;
+        let at = |k: usize| a + k * PAGE;
+        let read = |k: usize| unsafe { (at(k) as *const u64).read() };
+        assert_eq!(XMemMapPhysicalPages(at(0) as *mut c_void, 2, pages.as_ptr()), at(0) as *mut c_void);
+        // SAFETY: mapped read-write.
+        unsafe {
+            (at(0) as *mut u64).write(11);
+            (at(1) as *mut u64).write(22);
+        }
+        let page = PAGE as u64;
+        assert!(map_aliases(&[(at(3) as u64, at(0) as u64, page)]));
+        assert_eq!(read(3), 11);
+        // Unmapped: gone for everyone but the system.
+        assert!(map_aliases(&[(at(3) as u64, 0, page)]));
+        assert!(physical().views.get(&at(3)).is_none());
+        assert!(physical().stale.contains_key(&at(3)));
+        assert_eq!(query(at(3) as *mut c_void).host.State, MEM_COMMIT, "the view is still there");
+        // Mapped again from another page: that page shows, the stale view is gone.
+        assert!(map_aliases(&[(at(3) as u64, at(1) as u64, page)]));
+        assert_eq!(read(3), 22);
+        assert!(!physical().stale.contains_key(&at(3)));
+        // The same by the page, side by side.
+        {
+            let mut physical = physical();
+            assert!(change(&mut physical, vec![Op::new(at(3), None)], true));
+            assert!(physical.stale.contains_key(&at(3)) && physical.views.get(&at(3)).is_none());
+            let slice = physical.slice_at(at(0));
+            assert!(slice.is_some());
+            assert!(change(&mut physical, vec![Op::new(at(3), slice)], true));
+            assert!(!physical.stale.contains_key(&at(3)));
+        }
+        assert_eq!(read(3), 11);
+        // Unmapped once more, then the title frees its pages and the range.
+        assert!(map_aliases(&[(at(3) as u64, 0, page)]));
+        assert_eq!(XMemMapPhysicalPages(at(0) as *mut c_void, 4, std::ptr::null()), at(0) as *mut c_void);
+        assert!(!physical().stale.contains_key(&at(3)), "a mapping of the range unmaps it");
+        assert_eq!(query(at(3) as *mut c_void).host.State, MEM_RESERVE);
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
     }
 
     /// Pages keep what they hold however often they are mapped, moved and
