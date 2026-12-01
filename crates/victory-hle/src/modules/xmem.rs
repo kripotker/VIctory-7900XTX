@@ -1367,8 +1367,11 @@ fn alias_runs() -> bool {
 /// back to back (runs plazy1, plazy0): slow batches 26 (2.4 s) against 43
 /// (4.1 s), longest frame 543 ms against 774, 26.0 fps both; but RAM taken
 /// 14.8 GB against 13.9 and working set 20.8 against 17.0 (the old pages stay
-/// mapped). shortcut: off by default until a laptop pair says what it costs
-/// in RAM there.
+/// mapped). Laptop (Series S, under pressure, run scr-a-lazy against scr-a):
+/// black blotches on the main character's shirt in every shot, and no faster
+/// (slow batches 14.1 s against 11.7, p99 212 ms against 176). Keep it off;
+/// a page left mapped may be read through its old view after the title
+/// reuses it (not checked).
 fn lazy_unmap() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_LAZY.with(|t| t.get()) {
