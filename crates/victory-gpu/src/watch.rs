@@ -2637,8 +2637,9 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// 0 `texback::remapped`, 1 `descriptor::host::remapped`, 2
 /// `inplace::views_gone`, 3 `inplace::title_memory_freeing`, 4 waiting for
 /// the guards, 5 opening guarded blocks again; inside 3: 6 `port::forget`,
-/// 7 `shadow::in_place_let_go`.
-static REMAP_COSTS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+/// 7 `shadow::in_place_let_go`; inside 6: 8 waiting for its regions, 9
+/// letting go of retired heaps, 10 unmapping their views.
+static REMAP_COSTS: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
 
 pub(crate) fn remap_cost(part: usize, since: std::time::Instant) -> std::time::Instant {
     let now = std::time::Instant::now();
@@ -2648,7 +2649,7 @@ pub(crate) fn remap_cost(part: usize, since: std::time::Instant) -> std::time::I
 
 /// [`REMAP_COSTS`] since the last call, in milliseconds (for the runtime's
 /// log of slow page mappings).
-pub fn take_remap_costs() -> [f64; 8] {
+pub fn take_remap_costs() -> [f64; 11] {
     std::array::from_fn(|i| REMAP_COSTS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6)
 }
 

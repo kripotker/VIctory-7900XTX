@@ -41,7 +41,11 @@
 //! When the title maps other pages at such an address, what is in place
 //! there is let go (`crate::inplace::title_memory_freeing`) and the region
 //! forgotten; the view of ours is unmapped once nothing placed in the
-//! region's heap is left ([`sweep`]).
+//! region's heap is left ([`sweep`]). Not one view of the whole section
+//! with each heap on part of it: in game that made letting go of the heaps
+//! 23× as slow (22.5 s of the title's slow mapping batches in five minutes
+//! against 1.0, 15 fps against 23; run pwhole1, 7900 XTX), though 512 such
+//! heaps on their own are let go as fast either way.
 //!
 //! What it assumes: the CPU steps of ours that read this memory at
 //! submission (fills of constant buffers, the title's buffer copies done on
@@ -372,7 +376,9 @@ pub(crate) fn forget(at: usize, len: usize) {
     if BOUNDS[1].load(Ordering::Relaxed) <= at || BOUNDS[0].load(Ordering::Relaxed) >= end {
         return;
     }
+    let t = std::time::Instant::now();
     let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+    crate::watch::remap_cost(8, t);
     let keys: Vec<(u64, u64)> =
         regions.range((at.saturating_sub(MOST), 0)..(end, 0)).map(|(k, _)| *k).filter(|&(start, stop)| stop > at && start < end).collect();
     let gone: Vec<Region> = keys.iter().filter_map(|k| regions.remove(k)).collect();
@@ -413,11 +419,14 @@ fn sweep() {
         gone
     };
     for Region { heap, view, .. } in gone {
+        let t = std::time::Instant::now();
         drop(heap);
+        let t = crate::watch::remap_cost(9, t);
         // SAFETY: our own view; the heap opened on it is gone.
         if unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }) } != 0 {
             UNMAPPED.fetch_add(1, Ordering::Relaxed);
         }
+        crate::watch::remap_cost(10, t);
     }
 }
 
