@@ -17,6 +17,9 @@ use windows_sys::Win32::System::Memory as mem;
 
 /// By mapping: bytes asked for and where.
 static LIVE: Mutex<Option<HashMap<usize, (u64, &'static Location<'static>)>>> = Mutex::new(None);
+/// Since the start, by the line that made them: buffers and bytes, freed or not
+/// (the live ones above do not show which lines make and free buffers all the time).
+static MADE: Mutex<Option<HashMap<&'static Location<'static>, (u64, u64)>>> = Mutex::new(None);
 
 const KEY: GUID = GUID::from_u128(0x3c1f6a2e_9d4b_4c7e_a1f0_5b2e8d7c4a19);
 
@@ -70,6 +73,12 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
 /// `buffer`, mapped at `cpu`, was made at `at`.
 pub(crate) fn track(buffer: &ID3D12Resource, cpu: *mut u8, bytes: u64, at: &'static Location<'static>) {
     let cpu = cpu as usize;
+    {
+        let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+        let e = made.get_or_insert_default().entry(at).or_default();
+        e.0 += 1;
+        e.1 += bytes;
+    }
     LIVE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(cpu, (bytes, at));
     let gone = Box::into_raw(Box::new(Gone { methods: &GONE.0, references: AtomicU32::new(1), cpu }));
     // SAFETY: a COM object of ours with one reference, handed to the buffer
@@ -186,6 +195,19 @@ pub(crate) fn census() {
     shared.sort_by_key(|x| std::cmp::Reverse(x.0));
     let shared_text: Vec<String> =
         shared.iter().take(8).map(|(r, c, n, l)| format!("{} KiB ({} resident) holds {n} of {l}", c >> 10, r >> 20)).collect();
+    let mut made: Vec<(String, u64, u64)> = MADE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|m| {
+            m.iter()
+                .map(|(at, &(n, b))| (format!("{}:{}", at.file().rsplit(['/', '\\']).next().unwrap_or(""), at.line()), n, b))
+                .collect()
+        })
+        .unwrap_or_default();
+    made.sort_by_key(|x| std::cmp::Reverse(x.1));
+    let made_text: Vec<String> = made.iter().take(12).map(|(l, n, b)| format!("{l} {n} buffers {} MB", b >> 20)).collect();
+    tracing::info!("census: buffers of ours made since the start, by line: {}", made_text.join(", "));
     tracing::info!(single = holders.values().filter(|h| h.0 == 1).count(), "census: allocations holding more than one buffer of ours: {}", shared_text.join("; "));
     // The rest, by kind and exact size.
     // The process heap's segments our blocks were seen in.
