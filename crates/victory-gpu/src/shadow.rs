@@ -3047,6 +3047,8 @@ pub(crate) fn let_go_idle() {
             format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
         });
     }
+    #[cfg(feature = "diagnostics")]
+    remade::gone(&gone);
     for shadow in gone {
         LET_GO[0].fetch_add(1, Ordering::Relaxed);
         LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
@@ -5643,9 +5645,60 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     if made.card.is_some() {
         CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&made));
     }
+    #[cfg(feature = "diagnostics")]
+    if made.place.is_none() {
+        remade::made(start, len);
+    }
     note(&made);
     map.insert((start, len), made.clone());
     Some(made)
+}
+
+/// Windows of ours (not in place) made again after the idle sweep let them
+/// go, by how long after: whether keeping them longer would save the copies.
+#[cfg(feature = "diagnostics")]
+mod remade {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    /// When each let-go window went, by (start, len); and since the start:
+    /// windows made, those made again within 15, 30, 60, 120 s and later,
+    /// and the bytes of those within 60 s.
+    static STATE: Mutex<Option<(HashMap<(u64, u64), u64>, [u64; 7])>> = Mutex::new(None);
+    const LIMITS_MS: [u64; 4] = [15_000, 30_000, 60_000, 120_000];
+
+    pub(super) fn gone(gone: &[std::sync::Arc<super::Shadow>]) {
+        let now = crate::host::now_ms();
+        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let (at, _) = state.get_or_insert_default();
+        for s in gone.iter().filter(|s| s.place.is_none()) {
+            at.insert((s.start, s.len), now);
+        }
+    }
+
+    pub(super) fn made(start: u64, len: u64) {
+        let now = crate::host::now_ms();
+        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let (at, counts) = state.get_or_insert_default();
+        counts[0] += 1;
+        if let Some(went) = at.remove(&(start, len)) {
+            let gap = now.saturating_sub(went);
+            let bucket = LIMITS_MS.iter().position(|&l| gap < l).unwrap_or(LIMITS_MS.len());
+            counts[1 + bucket] += 1;
+            if gap < 60_000 {
+                counts[6] += len;
+            }
+        }
+        if counts[0] % 2000 == 0 {
+            tracing::info!(
+                made = counts[0],
+                again_within_15_30_60_120_later_s = ?&counts[1..6],
+                again_within_60_s_mb = counts[6] >> 20,
+                waiting = at.len(),
+                "windows of ours made, and made again after the idle sweep let them go"
+            );
+        }
+    }
 }
 
 /// Counts [`in_place_let_go`]s: a window opened in place outside the lock

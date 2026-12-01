@@ -253,12 +253,25 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
     Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias: start - at })
 }
 
+/// Refused as not one stretch of a section, by how the views cover it (none,
+/// with holes, scattered, one run but not the stretch): how many and bytes.
+static NOT_ONE: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
 /// Opens the stretch around `[at, end)` (64 KiB aligned) as a heap through
 /// a view of ours of the same pages.
 fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usize, String)> {
     let _busy = crate::host::Busy(1, std::time::Instant::now());
     let Some((first, bytes, section, offset)) = stretch(at as usize, (end - at) as usize) else {
-        return Err((3, format!("not one stretch of a section: {:?}", cover(at as usize, (end - at) as usize))));
+        let cover = cover(at as usize, (end - at) as usize);
+        let kind = match cover {
+            crate::inplace::Cover::None => 0,
+            crate::inplace::Cover::Holes => 1,
+            crate::inplace::Cover::Scattered => 2,
+            crate::inplace::Cover::Run(..) => 3,
+        };
+        NOT_ONE[kind * 2].fetch_add(1, Ordering::Relaxed);
+        NOT_ONE[kind * 2 + 1].fetch_add(end - at, Ordering::Relaxed);
+        return Err((3, format!("not one stretch of a section: {cover:?}")));
     };
     // The whole stretch, kept to what may be ported: the next buffer in it
     // finds the region made.
@@ -445,7 +458,12 @@ pub(crate) fn log(frames: f64) {
         let regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
         (regions.len(), regions.keys().map(|(start, end)| end - start).sum::<u64>())
     };
-    tracing::info!(alive, alive_mb = alive_bytes >> 20, region_mb = region_cell().map_or(0, |c| c >> 20),
+    let not_one: Vec<String> = ["none", "holes", "scattered", "run"]
+        .iter()
+        .enumerate()
+        .map(|(i, k)| format!("{k} {} ({} MB)", NOT_ONE[i * 2].load(Ordering::Relaxed), NOT_ONE[i * 2 + 1].load(Ordering::Relaxed) >> 20))
+        .collect();
+    tracing::info!(alive, alive_mb = alive_bytes >> 20, region_mb = region_cell().map_or(0, |c| c >> 20), not_one_stretch = not_one.join(", "),
         "renderer port 1 (VICTORY_PORT_CONSTANTS=1): {} regions of the title's graphics memory in place ({} MB), {} title buffers and windows placed in them \
          (no host copy, nothing sent up or fetched back for them); per frame on the CPU: {:.0} fills read out of them ({:.1} KB), {:.1} buffer copies \
          touching them ({:.1} KB); since the start refused: {} not one stretch of a section, {} not committed, {} by the host, {} no buffer; {} regions \

@@ -30,6 +30,11 @@
 //!   must have `ALLOW_CROSS_ADAPTER`; unordered access beside it is taken.
 //!   A texture must be row-major with one level. Tile mappings into such
 //!   a heap are refused and REMOVE THE DEVICE: never call them.
+//! - One heap cannot be opened over two views side by side, even of one
+//!   section (`OpenExistingHeapFromAddress1`: E_INVALIDARG, 7900 XTX), so
+//!   memory whose pages are scattered over a section cannot be one buffer
+//!   in place by remapping them in order either: such windows stay copies
+//!   (`crate::port`'s "scattered", most of its refusals).
 //! - While a heap opened from an address stands, the title cannot
 //!   decommit, release or protect the pages in it (`VirtualFree` and
 //!   `VirtualProtect` fail with error 87), nor unmap a view in it. Pages
