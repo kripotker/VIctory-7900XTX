@@ -2151,6 +2151,36 @@ impl<T> Spare<T> {
         self.kept.push((thing, size));
         None
     }
+
+    /// The things kept longest, out, until at most `most` bytes are kept.
+    fn trim(&mut self, most: u64) -> Vec<(T, u64)> {
+        let mut n = 0;
+        while self.bytes > most {
+            self.bytes -= self.kept[n].1;
+            n += 1;
+        }
+        self.kept.drain(..n).collect()
+    }
+}
+
+#[cfg(test)]
+mod spare_tests {
+    use super::Spare;
+
+    #[test]
+    fn trim_lets_go_of_the_longest_kept_down_to_the_most() {
+        let mut spare = Spare::new();
+        for (thing, size) in [(1, 10), (2, 20), (3, 30), (4, 40)] {
+            assert!(spare.give(thing, size, 1000).is_none());
+        }
+        let out: Vec<u32> = spare.trim(70).into_iter().map(|(t, _)| t).collect();
+        assert_eq!(out, [1, 2]);
+        assert_eq!(spare.bytes, 70);
+        assert_eq!(spare.take(30), Some(3));
+        assert!(spare.trim(1000).is_empty());
+        assert_eq!(spare.trim(0).len(), 1);
+        assert_eq!(spare.bytes, 0);
+    }
 }
 
 /// Scratch chunks no list holds.
@@ -2210,17 +2240,22 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     drop(freed);
 }
 
-/// Lets go of the scratch chunks kept idle, when the system is short of
-/// memory (`VICTORY_RESIDENCY=1`, [`crate::residency::pressured`]).
+/// Under memory pressure, the most bytes of scratch chunks kept idle.
+const SPARE_PRESSED: u64 = 32 << 20;
+
+/// Lets go of the scratch chunks kept idle past [`SPARE_PRESSED`], the
+/// longest kept first, when the system is short of memory
+/// (`VICTORY_RESIDENCY=1`, [`crate::residency::pressured`]). Letting go of
+/// all of them each second, lists made them again within it: 18,743 chunks
+/// (11.0 GB) made in five minutes against 453,491 taken from the spare
+/// ones, with pressure on from 40 s (Series S at the boat, run madeby1).
 fn trim_spare_chunks() {
     let freed: Vec<(Chunk, u64)> = {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        if spare.kept.is_empty() {
-            return;
-        }
-        spare.bytes = 0;
-        std::mem::take(&mut spare.kept)
+        SPARE.lock().unwrap_or_else(|e| e.into_inner()).trim(SPARE_PRESSED)
     };
+    if freed.is_empty() {
+        return;
+    }
     let count = freed.len() as u64;
     let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
     ALIVE[1].fetch_sub(count, Ordering::Relaxed);
