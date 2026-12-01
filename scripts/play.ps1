@@ -58,6 +58,12 @@ if ($Console -eq 'series-s') {
     # fps against 19.7-20.5, RAM within the runs' spread (desktop, -LowMemory: run hair-up6 against svideo1, shair1).
     # -More @{VICTORY_UPSCALER='7'} for FidelityFX.
     $settings.VICTORY_UPSCALER = '6'
+    if ($LowMemory) {
+        # The title's texture streaming pool at 2560 MiB, not 3977: close-up textures look the same. At the boat,
+        # back to back: RAM taken 9.8 GB against 11.3, 22.6 fps against 21.0, longest frame 457 ms against 770 (runs
+        # spool25c, spool0b); 9.3 against 12.4-13.9 GB in an earlier pair (spool25 against neon1, plazy0).
+        $settings.VICTORY_SERIES_S_STREAM_MB = '2560'
+    }
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }

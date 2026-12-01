@@ -75,7 +75,9 @@ card of its own it can be much slower (2.5 times on Linux/Proton with RADV), so
 it is off by default. `-Console series-s` runs the smaller
 console model: less memory, lower resolution. The script gives it the title's
 own upscaler, as on Series X: with FidelityFX, the console's choice, hair and
-beards come out speckled.
+beards come out speckled. With both switches the title's texture streaming pool
+is 2560 MiB instead of 3977 (`VICTORY_SERIES_S_STREAM_MB`): about 1.4 GB less
+RAM, close-up textures the same.
 
 On a hybrid-graphics PC, the runtime and offline pipeline checks prefer a
 high-performance adapter with Shader Model 6.6. The runtime logs its adapter
