@@ -209,9 +209,10 @@ fn journal_mut() -> std::sync::RwLockWriteGuard<'static, Journal> {
 
 /// Since the last line: waits and nanoseconds of waiting, of all threads, for
 /// the ranges held ([`ASKING`]), the journal to read it, the journal to note
-/// in it, and the guards (faults of the title's among them).
+/// in it, and the guards (faults of the title's among them); and the guards'
+/// lock as the title's write faults took it.
 #[cfg(feature = "diagnostics")]
-static WAITS: [[std::sync::atomic::AtomicU64; 2]; 4] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 4];
+static WAITS: [[std::sync::atomic::AtomicU64; 2]; 5] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 5];
 
 #[cfg(feature = "diagnostics")]
 fn waited<T>(what: usize, f: impl FnOnce() -> T) -> T {
@@ -235,7 +236,7 @@ pub(crate) fn lock_waits(frames: f64) -> String {
         let [n, ns] = [0, 1].map(|i| WAITS[what][i].swap(0, std::sync::atomic::Ordering::Relaxed));
         format!("{:.0} {:.2} ms", n as f64 / frames, ns as f64 / 1e6 / frames)
     };
-    format!("ranges held {}, journal read {}, journal noted in {}, guards {}", of(0), of(1), of(2), of(3))
+    format!("ranges held {}, journal read {}, journal noted in {}, guards {} (title threads' write faults among them {})", of(0), of(1), of(2), of(3), of(4))
 }
 
 /// The page ranges some thread is asking about: asking forgets what it
@@ -2845,6 +2846,12 @@ pub(crate) fn install() {
             let mut g = guards();
             #[cfg(feature = "diagnostics")]
             let waited = began.elapsed();
+            // Every write fault of the title's, the lock taken at once or not.
+            #[cfg(feature = "diagnostics")]
+            if ours.is_none() {
+                WAITS[4][0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                WAITS[4][1].fetch_add(waited.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
             let opened = open(&mut g, at, at + 1);
             if opened != 0 {
                 g.opened(block);
