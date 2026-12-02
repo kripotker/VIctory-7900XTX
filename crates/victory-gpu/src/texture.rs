@@ -123,16 +123,14 @@ struct Last {
 
 /// Whether a guarded texture the guard saw no write to is sampled at every
 /// check ([`fingerprint`]: 48 KiB and 256 bytes a 64 KiB block) and read
-/// whole when the sample changed (`VICTORY_TEXTURE_SAMPLE=0`: passed over,
-/// as before). The floral shirt at the boat was neon 4x4 blocks or another
-/// print in 13 of 20 runs: a change the guard misses. Reading every guarded
-/// texture whole at every check (`VICTORY_TEXTURE_GUARD=0`) found it, at
-/// ~4.5x the bytes read and ~1.2 fps (runs guard0a-d); the sample finds it
-/// at no measured cost (samp1, samp2: the right print, 23.3 fps, 20 MB of
-/// textures read a frame against 26).
+/// whole when the sample changed (`VICTORY_TEXTURE_SAMPLE=1`; off). Tried
+/// for the floral shirt at the boat (neon 4x4 blocks or another print in 13
+/// of 20 runs, a change the guard misses): the right print in samp1 and
+/// samp2, the wrong one in def1, so not enough; reading every guarded
+/// texture whole at every check (`VICTORY_TEXTURE_GUARD=0`, `play.ps1`) is.
 fn sample_unwritten() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SAMPLE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| crate::switch::on("VICTORY_TEXTURE_SAMPLE"))
 }
 
 /// Frames a guarded texture is hashed at every check from its first check,
