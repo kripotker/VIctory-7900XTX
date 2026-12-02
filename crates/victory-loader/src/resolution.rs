@@ -1,6 +1,7 @@
 //! The title's output size and render scale (`VICTORY_OUTPUT`,
 //! `VICTORY_RENDER_SCALE`, `VICTORY_FFX_SCALE`, `VICTORY_UPSCALER`, and
-//! Series S's texture streaming pool `VICTORY_SERIES_S_STREAM_MB`; each off
+//! the texture streaming pool `VICTORY_SERIES_S_STREAM_MB` and
+//! `VICTORY_SERIES_X_STREAM_MB`; each off
 //! without it): places
 //! in the title's code changed at load, each compared byte for byte first
 //! and left alone, said so, if it differs (another build of the title).
@@ -55,6 +56,21 @@ pub fn asked_stream_pool() -> Option<u32> {
 
 pub fn parse_stream_mb(spec: &str) -> Option<u32> {
     spec.trim().parse::<u32>().ok().filter(|mb| (1024..=3977).contains(mb))
+}
+
+/// `VICTORY_SERIES_X_STREAM_MB=<MiB>`, 1024 to 6236: the same pool on
+/// Series X ([`STREAM_POOL_X`]). `None` if unset or out of range (said why).
+pub fn asked_stream_pool_x() -> Option<u32> {
+    let spec = std::env::var("VICTORY_SERIES_X_STREAM_MB").ok()?;
+    let mb = parse_stream_mb_x(&spec);
+    if mb.is_none() {
+        eprintln!("VIctory: VICTORY_SERIES_X_STREAM_MB={spec}: expected 1024 to 6236");
+    }
+    mb
+}
+
+pub fn parse_stream_mb_x(spec: &str) -> Option<u32> {
+    spec.trim().parse::<u32>().ok().filter(|mb| (1024..=6236).contains(mb))
 }
 
 /// Sizes the title has a display mode for (its own list, +0x615c0c0).
@@ -210,6 +226,22 @@ pub fn needs_larger_budgets(scale: f32) -> bool {
 /// (neon1, plazy0), the card's 8.0 GB against 9.4 and 9.7; textures looked
 /// the same; 21.9 fps against 23.6 and 26.0, one run each.
 pub const STREAM_POOL_S: Site = Site { at: 0x24796d3, what: "Series S's texture streaming pool", bytes: &[0x41, 0xb9, 0x00, 0x00, 0x90, 0xf8] };
+
+/// The same pool on Series X, set just before (+0x1424796bc): `mov r11,
+/// 185c00000h`, 6236 MiB, all of it allocated and mapped at the start as on
+/// Series S.
+pub const STREAM_POOL_X: Site = Site {
+    at: 0x24796bc,
+    what: "Series X's texture streaming pool",
+    bytes: &[0x49, 0xbb, 0x00, 0x00, 0xc0, 0x85, 0x01, 0x00, 0x00, 0x00],
+};
+
+/// What goes at [`STREAM_POOL_X`] for `mb` MiB.
+pub fn stream_pool_code_x(mb: u32) -> Vec<u8> {
+    let mut c = vec![0x49, 0xbb];
+    c.extend((u64::from(mb) << 20).to_le_bytes());
+    c
+}
 
 /// What goes at [`STREAM_POOL_S`] for `mb` MiB.
 pub fn stream_pool_code(mb: u32) -> Vec<u8> {
@@ -376,6 +408,9 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     if let Some(mb) = asked_stream_pool() {
         asked.push((&STREAM_POOL_S, stream_pool_code(mb), format!("{mb} MiB")));
     }
+    if let Some(mb) = asked_stream_pool_x() {
+        asked.push((&STREAM_POOL_X, stream_pool_code_x(mb), format!("{mb} MiB")));
+    }
     if let Some(kind) = asked_upscaler() {
         asked.push((&PICKER, picker_code(kind), format!("returns {kind}")));
     }
@@ -491,6 +526,9 @@ mod tests {
         assert_eq!(parse_stream_mb("2560"), Some(2560));
         assert_eq!(parse_stream_mb("4000"), None);
         assert_eq!(parse_stream_mb("512"), None);
+        assert_eq!(stream_pool_code_x(6236), STREAM_POOL_X.bytes);
+        assert_eq!(parse_stream_mb_x("4096"), Some(4096));
+        assert_eq!(parse_stream_mb_x("7000"), None);
     }
 
     #[test]
