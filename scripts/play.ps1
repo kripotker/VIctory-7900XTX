@@ -70,11 +70,13 @@ if ($Console -eq 'series-s') {
         $settings.VICTORY_SERIES_S_STREAM_MB = '2560'
     }
 } elseif ($LowMemory) {
-    # Series X: a 1080p output rendered at 1080p, not 4K rendered at 2560x1440. At the boat, desktop: RAM 17.3-17.6
-    # GB against 18.4, card 7.1-7.5 GB against 8.2-8.5, 19.6 and 18.6 fps against 16.6 (runs xlap1, xout1 against
-    # xbase1, measured 10-180 s after the load). The streaming pool at 4096 MiB, not 6236: no change at the boat,
-    # where the title fills less than that; it bounds the pool later on. -More @{VICTORY_OUTPUT='3840x2160'} for 4K.
-    $settings.VICTORY_OUTPUT = '1920x1080'; $settings.VICTORY_RENDER_SCALE = '1.0'; $settings.VICTORY_SERIES_X_STREAM_MB = '4096'
+    # Series X: a 2560x1440 output (the title's mode nearest the laptop's 2800x1800 screen; sizes not in its list
+    # break, runs xnat1, xnat2) rendered at 1920x1080, not 4K rendered at 2560x1440. At the boat, desktop: RAM
+    # 17.3-17.9 GB against 18.4, card 7.3-7.7 GB against 8.2-8.5, 19.2 fps against 16.6 (run xq1440 against xbase1,
+    # measured 10-180 s after the load); 1080p output at 1080p was the same within the spread (xlap1, xout1). The
+    # streaming pool at 4096 MiB, not 6236: no change at the boat, where the title fills less than that; it bounds
+    # the pool later on. -More @{VICTORY_OUTPUT='1920x1080'; VICTORY_RENDER_SCALE='1.0'} for 1080p.
+    $settings.VICTORY_OUTPUT = '2560x1440'; $settings.VICTORY_RENDER_SCALE = '0.75'; $settings.VICTORY_SERIES_X_STREAM_MB = '4096'
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }

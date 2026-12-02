@@ -77,7 +77,10 @@ pub fn parse_stream_mb_x(spec: &str) -> Option<u32> {
 pub const MODES: [(u32, u32); 5] = [(1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160)];
 
 /// `VICTORY_OUTPUT=<w>x<h>`: one of [`MODES`]. `None` if unset or not one
-/// (said why).
+/// (said why). Other sizes, written the same way, do not work: the title
+/// still made a 2560x1440 window, and at 2800x1800 parts of the picture came
+/// out at other sizes and places (run xnat1), at 2800x1576 it wrote to address
+/// 0 at +0x2215c35 ~30 s in (xnat2).
 pub fn asked_output() -> Option<(u32, u32)> {
     let spec = std::env::var("VICTORY_OUTPUT").ok()?;
     let size = parse_output(&spec);
