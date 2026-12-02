@@ -2227,9 +2227,12 @@ const UPLOAD_SPARE_MOST: usize = 256;
 static UPLOAD_SPARE_TAKEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Whether lists' small upload buffers are kept for others
-/// (`VICTORY_UPLOAD_SPARE=0`: one made for each, as before).
+/// (`VICTORY_UPLOAD_SPARE=1`). Off by default: no measured frame gain, and the
+/// first run with it always on (head1) showed the neon shirt, which may be the
+/// older texture race but was not ruled out.
 fn upload_spare() -> bool {
-    crate::toggled!("VICTORY_UPLOAD_SPARE")
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_UPLOAD_SPARE"))
 }
 
 /// A list was reset after its submissions ran: its unit upload buffers go
