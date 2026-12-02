@@ -111,11 +111,28 @@ struct Last {
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
     hot_until: u64,
+    /// The memory's [`fingerprint`] at the last guarded check
+    /// ([`sample_unwritten`]; 0: not taken).
+    print: u64,
     /// Last read through the kernel while the runtime remapped title memory
     /// ([`no_wait`]): pages of it may have been the ones about to go (a
     /// view is changed a run of pages at a time), so it is read again under
     /// the lock, a texture read once too.
     unsettled: bool,
+}
+
+/// Whether a guarded texture the guard saw no write to is sampled at every
+/// check ([`fingerprint`]: 48 KiB and 256 bytes a 64 KiB block) and read
+/// whole when the sample changed (`VICTORY_TEXTURE_SAMPLE=0`: passed over,
+/// as before). The floral shirt at the boat was neon 4x4 blocks or another
+/// print in 13 of 20 runs: a change the guard misses. Reading every guarded
+/// texture whole at every check (`VICTORY_TEXTURE_GUARD=0`) found it, at
+/// ~4.5x the bytes read and ~1.2 fps (runs guard0a-d); the sample finds it
+/// at no measured cost (samp1, samp2: the right print, 23.3 fps, 20 MB of
+/// textures read a frame against 26).
+fn sample_unwritten() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SAMPLE").is_none_or(|v| v != "0"))
 }
 
 /// Frames a guarded texture is hashed at every check from its first check,
@@ -1343,7 +1360,18 @@ impl Staging {
                 last.hot_until = frame + HOT_FRAMES;
             }
             let hot = hot_textures() && frame < last.hot_until;
-            if unwritten && !turn && !hot {
+            let skip = unwritten && !turn && !hot;
+            if sample_unwritten() {
+                // The texture's memory sampled at every guarded check: one
+                // the guard saw no write to is passed over only while the
+                // sample is the same.
+                let print = fingerprint(start as u64, size as u64);
+                let same = last.print == print;
+                last.print = print;
+                if skip && same {
+                    return 0;
+                }
+            } else if skip {
                 return 0;
             }
             blind = unwritten;

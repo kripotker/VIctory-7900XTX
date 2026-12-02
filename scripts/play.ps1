@@ -24,11 +24,6 @@ $settings = @{
     VICTORY_JOIN_COPIES = '1'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '2'
     VICTORY_INDIRECT_BATCH = '2'; VICTORY_MAP_THREADS = '1'; VICTORY_TITLE_PRIORITIES = '0'; VICTORY_CARD_AWAKE = '1'
     VICTORY_SHOW_AFTER = '1'; VICTORY_AMBIENT = '0.8'; VICTORY_D3D12_DRED = 'light'
-    # Guarded textures hashed at every check, not every eighth frame: the floral shirt at the boat came out as neon 4x4
-    # blocks or another print in 13 of 20 runs; with this, the right print in 4 of 4 (Series S, -LowMemory, runs
-    # guard0a-d), at ~1.2 fps (22.0 against 23.2 fps, median frame +1.5 ms, measured 10-180 s after the load) and the
-    # same RAM. Hashing the guarded ones by frames passed instead of every eighth frame by address did not help (turn1).
-    VICTORY_TEXTURE_GUARD = '0'
 }
 if ($Safe) {
     $settings.VICTORY_UNDER_WIDE = '0'; $settings.VICTORY_LAND_ECHO = '0'
