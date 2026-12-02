@@ -2212,6 +2212,52 @@ mod spare_tests {
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
+/// The size of the upload buffers lists take from [`UPLOAD_SPARE`].
+const UPLOAD_UNIT: u64 = 64 << 10;
+
+/// Upload buffers of one [`UPLOAD_UNIT`] that lists are done with, by kind
+/// (0 upload memory, 1 shared, as [`HostList::upload`] makes them): buffer
+/// and mapped address. Lists made ~50 a second, each a creation, a wait for
+/// residency and a mapping (run lprof3: ~1.5% of the list threads), and
+/// such churn slows the runtime's page mappings too. At most
+/// [`UPLOAD_SPARE_MOST`] a kind are kept.
+static UPLOAD_SPARE: [Mutex<Vec<(ID3D12Resource, usize)>>; 2] = [const { Mutex::new(Vec::new()) }; 2];
+const UPLOAD_SPARE_MOST: usize = 256;
+/// Upload buffers of the unit taken from the spares, and made.
+static UPLOAD_SPARE_TAKEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether lists' small upload buffers are kept for others
+/// (`VICTORY_UPLOAD_SPARE=0`: one made for each, as before).
+fn upload_spare() -> bool {
+    crate::toggled!("VICTORY_UPLOAD_SPARE")
+}
+
+/// A list was reset after its submissions ran: its unit upload buffers go
+/// back to [`UPLOAD_SPARE`], or are freed past [`UPLOAD_SPARE_MOST`].
+fn give_uploads(buffers: Vec<(ID3D12Resource, usize, usize)>) {
+    if buffers.is_empty() {
+        return;
+    }
+    let mut freed = Vec::new();
+    for (buffer, data, kind) in buffers {
+        let mut spare = UPLOAD_SPARE[kind].lock().unwrap_or_else(|e| e.into_inner());
+        if spare.len() < UPLOAD_SPARE_MOST {
+            spare.push((buffer, data));
+        } else {
+            freed.push(buffer);
+        }
+    }
+    // (Released with no lock held.)
+    drop(freed);
+    let [taken, made] = UPLOAD_SPARE_TAKEN.each_ref().map(|n| n.load(Ordering::Relaxed));
+    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let all = taken + made;
+    if all >= 2 * SAID.load(Ordering::Relaxed).max(512) {
+        SAID.store(all, Ordering::Relaxed);
+        tracing::info!(taken, made, "lists' small upload buffers since the start: taken from the spares, made (VICTORY_UPLOAD_SPARE=0: one made for each)");
+    }
+}
+
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     if scratch_pool()
         && let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
@@ -2564,7 +2610,12 @@ struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
-    /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
+    /// Upload buffers of one [`UPLOAD_UNIT`] taken from or for
+    /// [`UPLOAD_SPARE`] (buffer, mapped address, kind): given back to it at
+    /// the list's reset ([`HostList::clear`]), dropped with the list else.
+    spare_uploads: Vec<(ID3D12Resource, usize, usize)>,
+    /// The bytes of `uploads` and `spare_uploads` (counted in [`ALIVE`] while
+    /// they are held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
     /// descriptor heaps): the title may release its objects before it
@@ -2628,7 +2679,7 @@ impl Deferred {
 
 impl Drop for Deferred {
     fn drop(&mut self) {
-        ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
+        ALIVE[6].fetch_sub((self.uploads.len() + self.spare_uploads.len()) as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
     }
 }
@@ -6742,7 +6793,10 @@ impl HostList {
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let spare = std::mem::take(&mut self.deferred().spare_uploads);
         *self.deferred() = Deferred::default();
+        // Every submission of the list has run (as for its scratch below).
+        give_uploads(spare);
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -7229,6 +7283,7 @@ impl HostList {
             let deferred = self.deferred();
             if !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
+                && deferred.spare_uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
@@ -7388,13 +7443,35 @@ impl HostList {
         self.deferred().writes.push((dst as usize, what, bytes));
     }
 
-    /// A mapped upload buffer of `size` bytes, alive until the list is
-    /// reset.
-    ///
-    /// shortcut: one buffer per copy; pool them once uploads are frequent.
+    /// A mapped upload buffer of `size` bytes (or more), alive until the
+    /// list is reset. One of a 64 KiB unit at most ([`UPLOAD_UNIT`], what a
+    /// buffer of its own takes anyway) is one of [`UPLOAD_SPARE`]'s.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         // With [`card_steps`] the card may be the one that fills it.
-        let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
+        let kind = usize::from(card_steps::stage() > 1);
+        let make = |size: u64| if kind == 1 { host.shared_buffer(size) } else { host.upload_buffer(size) };
+        if size <= UPLOAD_UNIT && upload_spare() {
+            let spare = UPLOAD_SPARE[kind].lock().unwrap_or_else(|e| e.into_inner()).pop();
+            let (buffer, data) = match spare {
+                Some((buffer, data)) => {
+                    UPLOAD_SPARE_TAKEN[0].fetch_add(1, Ordering::Relaxed);
+                    (buffer, data as *mut u8)
+                }
+                None => {
+                    UPLOAD_SPARE_TAKEN[1].fetch_add(1, Ordering::Relaxed);
+                    let (buffer, data) = make(UPLOAD_UNIT)?;
+                    name(&buffer, || "list upload (64 KiB unit)".into());
+                    (buffer, data)
+                }
+            };
+            let mut deferred = self.deferred();
+            ALIVE[6].fetch_add(1, Ordering::Relaxed);
+            ALIVE[7].fetch_add(UPLOAD_UNIT, Ordering::Relaxed);
+            deferred.upload_bytes += UPLOAD_UNIT;
+            deferred.spare_uploads.push((buffer.clone(), data as usize, kind));
+            return Some((buffer, data));
+        }
+        let (buffer, data) = make(size)?;
         name(&buffer, || format!("list upload {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
         Some((buffer, data))
