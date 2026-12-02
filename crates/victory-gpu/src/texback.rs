@@ -116,6 +116,18 @@ impl Target {
         let copy = crate::resource::host_copy(resource)?;
         let _mapping = crate::watch::title_memory_reading();
         let (layout, at, size) = crate::resource::title_texture(resource)?;
+        // shortcut: XOR modes (pipe and bank bits from the console's pipe
+        // configuration, unknown here) cannot be tiled back; not copying them
+        // spares the copy and the read-back that `land` would drop. Run tile1:
+        // 256x256 4-byte SW_64KB_R_X, about 1 in 8 of the copies back.
+        if !layout.addressable() {
+            static UNTILED: AtomicU64 = AtomicU64::new(0);
+            let untiled = UNTILED.fetch_add(1, Ordering::Relaxed) + 1;
+            if untiled.is_power_of_two() {
+                tracing::info!(untiled, desc = ?layout.desc, "a texture of a kind copied back is in a layout we cannot tile: not copied");
+            }
+            return None;
+        }
         let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
         let ticket = track(resource as usize, at, end);
         Some(Self { copy, layout, ticket })
@@ -256,8 +268,11 @@ pub(crate) fn land(back: &Back) {
         // SAFETY: the subresource's part of the mapped buffer.
         let linear = unsafe { std::slice::from_raw_parts(data.cast::<u8>().add(footprint.Offset as usize), len) };
         if let Err(e) = back.layout.tile(&mut tiled, mip, slice, linear, pitch, pitch * rows as usize) {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
+            static UNTILED: AtomicU64 = AtomicU64::new(0);
+            let untiled = UNTILED.fetch_add(1, Ordering::Relaxed) + 1;
+            if untiled.is_power_of_two() {
+                tracing::warn!(?e, mip, slice, untiled, desc = ?back.layout.desc, "a texture copied back could not be tiled");
+            }
             // SAFETY: mapped above.
             unsafe { back.buffer.Unmap(0, None) };
             return;
