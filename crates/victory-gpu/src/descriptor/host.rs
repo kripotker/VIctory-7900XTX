@@ -4552,12 +4552,15 @@ fn make_twinned(
             }
             const BUFFER: u32 = 1;
             if resource[0] != BUFFER {
-                // shortcut: unordered access to a texture the title placed
-                // itself is not mirrored; give it a resource as shader
-                // views of such textures get when a dispatch writes one.
-                // Each texture is said once (the first 64), with how many times
-                // such a view was asked for so far: what shaders write through
-                // them is lost.
+                // A texture view the host cannot make: unordered access to
+                // a texture the title placed itself (shortcut: not mirrored;
+                // give it a resource as shader views of such textures get
+                // when a dispatch writes one), or a shader view of a
+                // texture not found at its address (address 0 in the runs of
+                // 2026-12-02: thousands of views of BC1/BC4/BC7 textures made
+                // before their memory is given). Each address is said once
+                // (the first 64), with how many times such a view was asked
+                // for so far.
                 static SAID: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
                 static TIMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let times = TIMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -4567,7 +4570,8 @@ fn make_twinned(
                     tracing::warn!(
                         address = format_args!("{at:#x}"),
                         times,
-                        "placed unordered texture view not mirrored (null: writes through it are lost): resource {resource:?}, view {:?}",
+                        unordered,
+                        "placed texture view not mirrored (null: reads give zeros, writes are lost): resource {resource:?}, view {:?}",
                         &desc[..10]
                     );
                 }
