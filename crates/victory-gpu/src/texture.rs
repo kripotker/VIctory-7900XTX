@@ -93,6 +93,10 @@ pub(crate) struct Staging {
     /// recorded again about a second later if the card has room by then
     /// ([`upload`]).
     waiting: std::sync::atomic::AtomicU64,
+    /// Diagnostics ([`audit`]): the digest of the memory last detiled into
+    /// it, and the line of this file that detiled it.
+    #[cfg(feature = "diagnostics")]
+    audit: Mutex<Option<(Digest, u32)>>,
 }
 
 /// What a texture's staging buffer holds: the hash of the memory detiled
@@ -550,6 +554,8 @@ pub(crate) fn let_go() -> [u64; 2] {
 /// Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
+    #[cfg(feature = "diagnostics")]
+    audit::start();
     const IDLE_FRAMES: u64 = 4;
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let Some(map) = map.as_mut() else {
@@ -1257,6 +1263,10 @@ impl Staging {
     fn note_held(&self) {
         let hash = self.last.lock().unwrap_or_else(|e| e.into_inner()).hash;
         *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = hash.map(|hash| (self.first, hash));
+        #[cfg(feature = "diagnostics")]
+        if audit::on() {
+            audit::held(self);
+        }
     }
 
     /// Detiles the texture memory into the staging buffer if it changed
@@ -1567,7 +1577,13 @@ impl Staging {
     }
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
+    #[cfg_attr(feature = "diagnostics", track_caller)]
     fn detile(&self, tiled: &[u8]) {
+        #[cfg(feature = "diagnostics")]
+        if audit::on() {
+            *self.audit.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((digest(tiled), std::panic::Location::caller().line()));
+        }
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
@@ -2040,9 +2056,255 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         detiled: std::sync::atomic::AtomicU32::new(0),
         judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
         waiting: std::sync::atomic::AtomicU64::new(0),
+        #[cfg(feature = "diagnostics")]
+        audit: Mutex::new(None),
     });
     map.insert(resource as usize, s.clone());
     Some(s)
+}
+
+/// Diagnostics, `VICTORY_TEXTURE_AUDIT=1`: every two seconds staged
+/// textures are read again under the remap lock (512 MB a pass, in turns)
+/// and their memory compared with what was last detiled from it. One whose
+/// memory was already so at an earlier look, that a list used since, yet
+/// still differs from what we detiled, shows the card a stale or garbled
+/// picture: a write we missed, or a fill from pages that were not the
+/// texture's (the neon 4x4 floral shirt). Logged with the line of this file
+/// that last filled it.
+#[cfg(feature = "diagnostics")]
+mod audit {
+    use super::*;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    pub(super) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| crate::switch::on("VICTORY_TEXTURE_AUDIT"))
+    }
+
+    pub(super) fn start() {
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        if on() {
+            STARTED.call_once(|| {
+                let _ = std::thread::Builder::new().name("victory-texture-audit".into()).spawn(run);
+            });
+        }
+    }
+
+    /// A host copy's upload has run: what it holds, by its title memory.
+    struct Held {
+        holds: std::sync::Weak<crate::resource::Holds>,
+        read: usize,
+        desc: String,
+        line: u32,
+        once: bool,
+        /// When its upload ran (`crate::host::now_ms`, frame), and the
+        /// memory's [`fingerprint`] then: what the looks after an upload
+        /// compare with.
+        ms: u64,
+        frame: u64,
+        print: u64,
+    }
+
+    static HELD: Mutex<Option<HashMap<usize, Held>>> = Mutex::new(None);
+
+    pub(super) fn held(s: &Staging) {
+        let line = s.audit.lock().unwrap_or_else(|e| e.into_inner()).map_or(0, |(_, line)| line);
+        let held = Held {
+            holds: Arc::downgrade(&s.holds),
+            read: s.read,
+            desc: format!("{:?}", s.layout.desc),
+            line,
+            once: s.once.load(Relaxed),
+            ms: crate::host::now_ms(),
+            frame: crate::frame::current(),
+            print: fingerprint(s.memory as u64, s.read as u64),
+        };
+        HELD.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(s.memory as usize, held);
+    }
+
+    /// Host copies by what their last upload was filled from: one whose
+    /// memory stayed the same between two looks, seconds apart, yet is not
+    /// what the copy holds, and that a slot still shows by index, shows the
+    /// card a stale or garbled texture (the textures picked by index have
+    /// no staging buffer after their upload, so the pass over staged
+    /// textures never sees them). Of ~1,000 such copies a pass at the
+    /// heaviest moments, all but 0-7 were shown by no slot (run aud4):
+    /// textures streamed out whose memory the title gave to others.
+    fn copies(cursor: &mut usize, differed: &mut HashMap<usize, (Digest, u64)>, told: &mut HashMap<usize, (u128, u64)>) {
+        const BUDGET: u64 = 1 << 30;
+        let mut all: Vec<(usize, std::sync::Weak<crate::resource::Holds>, usize)> = {
+            let mut map = HELD.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(map) = map.as_mut() else { return };
+            map.retain(|_, h| h.holds.strong_count() > 0);
+            map.iter().map(|(&k, h)| (k, h.holds.clone(), h.read)).collect()
+        };
+        all.sort_unstable_by_key(|e| e.0);
+        let begin = all.partition_point(|e| e.0 < *cursor);
+        let [mut bytes, mut n, mut same, mut differ, mut stale, mut viewed, mut new, mut partial] = [0u64; 8];
+        for (at, holds, read) in all[begin..].iter().chain(&all[..begin]) {
+            if bytes >= BUDGET {
+                break;
+            }
+            *cursor = at.wrapping_add(1);
+            let Some(holds) = holds.upgrade() else { continue };
+            let Some((_, held)) = *holds.lock().unwrap_or_else(|e| e.into_inner()) else { continue };
+            let looked = crate::host::moment();
+            let now = {
+                let _mapped = crate::watch::title_memory_reading();
+                if !committed(*at as *const u8, *read) {
+                    partial += 1;
+                    continue;
+                }
+                // SAFETY: committed memory, which stays so while `_mapped` is held.
+                digest(unsafe { std::slice::from_raw_parts(*at as *const u8, *read) })
+            };
+            bytes += *read as u64;
+            n += 1;
+            if now == held {
+                same += 1;
+                differed.remove(at);
+                if let Some((_, ms)) = told.remove(at) {
+                    tracing::info!(
+                        memory = format_args!("{at:#x}"),
+                        stale_s = (crate::host::now_ms().saturating_sub(ms)) as f64 / 1e3,
+                        "texture audit: a host copy found stale holds its memory again"
+                    );
+                }
+                continue;
+            }
+            differ += 1;
+            match differed.get(at) {
+                Some(&(was, _)) if was == now => {}
+                _ => {
+                    differed.insert(*at, (now, looked));
+                    continue;
+                }
+            }
+            stale += 1;
+            // A copy no slot shows by index any more (the title streamed
+            // the texture out and reused its memory) is stale for nobody.
+            if crate::descriptor::host::first_viewed(*at as u64).is_none() {
+                continue;
+            }
+            viewed += 1;
+            // Small ones (the title's data textures, 16 x n) are many and
+            // not what shows garbled: counted, not told.
+            if *read >= 64 << 10 && told.len() < 300 && told.get(at).is_none_or(|t| t.0 != held.0) {
+                told.insert(*at, (held.0, crate::host::now_ms()));
+                new += 1;
+                let map = HELD.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(h) = map.as_ref().and_then(|m| m.get(at)) {
+                    let watched = crate::watch::writes(*at, *at + *read, false).is_some();
+                    let print = fingerprint(*at as u64, *read as u64);
+                    tracing::warn!(
+                        memory = format_args!("{at:#x}"),
+                        bytes = h.read,
+                        desc = h.desc,
+                        line = h.line,
+                        once = h.once,
+                        watched,
+                        uploaded_s_ago = (crate::host::now_ms().saturating_sub(h.ms)) as f64 / 1e3,
+                        frames_since = crate::frame::current().saturating_sub(h.frame),
+                        fingerprint_same = print == h.print,
+                        "texture audit: a host copy differs from its memory, which has stayed the same since an earlier look"
+                    );
+                }
+            }
+        }
+        tracing::info!(
+            "texture audit: {n} host copies read ({} MB) of {}: {same} hold their memory, {differ} not; {stale} of those unchanged since an earlier look, {viewed} of them in a slot now ({new} new); {partial} partly mapped",
+            bytes >> 20,
+            all.len()
+        );
+    }
+
+    fn run() {
+        let (mut cursor2, mut differed2, mut told) = (0usize, HashMap::new(), HashMap::new());
+        const BUDGET: u64 = 512 << 20;
+        let mut cursor = 0usize;
+        // Memory found differing from what was detiled: its digest then,
+        // and when (`crate::host::moment`).
+        let mut differed: HashMap<usize, (Digest, u64)> = HashMap::new();
+        let mut reported = 0u32;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let mut all: Vec<(usize, std::sync::Weak<Staging>)> = {
+                let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(map) = map.as_ref() else { continue };
+                map.iter().map(|(&k, s)| (k, Arc::downgrade(s))).collect()
+            };
+            all.sort_unstable_by_key(|(k, _)| *k);
+            let begin = all.partition_point(|(k, _)| *k < cursor);
+            let [mut bytes, mut n, mut same, mut differ, mut stale, mut stale_used, mut partial] = [0u64; 7];
+            for (key, weak) in all[begin..].iter().chain(&all[..begin]) {
+                if bytes >= BUDGET {
+                    break;
+                }
+                cursor = key.wrapping_add(1);
+                let Some(s) = weak.upgrade() else { continue };
+                let Some((detiled, line)) = *s.audit.lock().unwrap_or_else(|e| e.into_inner()) else {
+                    continue;
+                };
+                let at = s.memory as usize;
+                let looked = crate::host::moment();
+                let now = {
+                    let _mapped = crate::watch::title_memory_reading();
+                    if !committed(s.memory, s.read) {
+                        partial += 1;
+                        continue;
+                    }
+                    // SAFETY: committed memory, which stays so while
+                    // `_mapped` is held.
+                    digest(unsafe { std::slice::from_raw_parts(s.memory, s.read) })
+                };
+                bytes += s.read as u64;
+                n += 1;
+                if now == detiled {
+                    same += 1;
+                    differed.remove(&at);
+                    continue;
+                }
+                differ += 1;
+                let since = match differed.get(&at) {
+                    Some(&(was, since)) if was == now => since,
+                    _ => {
+                        differed.insert(at, (now, looked));
+                        continue;
+                    }
+                };
+                stale += 1;
+                if s.used.load(Relaxed) <= since {
+                    continue;
+                }
+                stale_used += 1;
+                if reported < 40 {
+                    reported += 1;
+                    let watched = crate::watch::writes(at, at + s.read, false).is_some();
+                    tracing::warn!(
+                        memory = ?s.memory,
+                        bytes = s.read,
+                        desc = ?s.layout.desc,
+                        first = s.first,
+                        line,
+                        once = s.once.load(Relaxed),
+                        on_demand = s.on_demand,
+                        dirty = s.dirty.load(Relaxed),
+                        uploaded = s.uploaded.load(Relaxed),
+                        watched,
+                        "texture audit: a texture used since its memory last changed differs from what was detiled from it"
+                    );
+                }
+            }
+            differed.retain(|_, &mut (_, since)| !crate::host::long_ago(since, 60_000, 0));
+            copies(&mut cursor2, &mut differed2, &mut told);
+            differed2.retain(|_, &mut (_, since)| !crate::host::long_ago(since, 60_000, 0));
+            tracing::info!(
+                "texture audit: {n} staged textures read ({} MB) of {}: {same} as detiled, {differ} not; {stale} of those unchanged since an earlier look, {stale_used} of them used since; {partial} partly mapped",
+                bytes >> 20,
+                all.len()
+            );
+        }
+    }
 }
 
 #[cfg(test)]
