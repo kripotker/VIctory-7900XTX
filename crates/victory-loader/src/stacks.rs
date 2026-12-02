@@ -72,17 +72,18 @@ pub fn thread_times_on_request() {
     std::thread::spawn(move || {
         use windows_sys::Win32::Foundation::FILETIME;
         use windows_sys::Win32::System::Threading::GetThreadTimes;
+        // Kernel and user time.
         let busy = |thread: HANDLE| {
             let mut t = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
             // SAFETY: four FILETIMEs for the thread's times.
             if unsafe { GetThreadTimes(thread, &mut t[0], &mut t[1], &mut t[2], &mut t[3]) } == 0 {
-                return 0u64;
+                return [0u64; 2];
             }
             let ft = |f: &FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
-            ft(&t[2]) + ft(&t[3])
+            [ft(&t[2]), ft(&t[3])]
         };
         std::thread::sleep(from.saturating_sub(start.elapsed()));
-        let mut threads: Vec<(u32, HANDLE, u64)> = Vec::new();
+        let mut threads: Vec<(u32, HANDLE, [u64; 2])> = Vec::new();
         for id in other_threads() {
             // SAFETY: opens a thread of our own process.
             let thread = unsafe { OpenThread(THREAD_QUERY_INFORMATION, 0, id) };
@@ -96,8 +97,12 @@ pub fn thread_times_on_request() {
         let mut rows: Vec<(f64, String)> = threads
             .iter()
             .map(|&(id, thread, before)| {
-                let used = busy(thread).saturating_sub(before) as f64 / 1e7;
-                (used / secs * 100.0, format!("{id} \"{}\" start {}", name_of(thread), locate(start_of(thread))))
+                let [kernel, user] = busy(thread);
+                let kernel = kernel.saturating_sub(before[0]) as f64 / 1e7;
+                let used = kernel + user.saturating_sub(before[1]) as f64 / 1e7;
+                let pct = used / secs * 100.0;
+                let who = format!("{id} \"{}\" start {}", name_of(thread), locate(start_of(thread)));
+                (pct, format!("{who} kernel {:.1}%", kernel / secs * 100.0))
             })
             .collect();
         rows.sort_by(|a, b| b.0.total_cmp(&a.0));
