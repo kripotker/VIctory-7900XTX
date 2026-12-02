@@ -534,25 +534,29 @@ fn log_blocks(places: &[std::sync::atomic::AtomicUsize], sizes: &[AtomicU64], st
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     // SAFETY: the executable's own handle.
     let base = unsafe { GetModuleHandleW(std::ptr::null()) } as u64;
-    let mut by_stack: std::collections::HashMap<Vec<u64>, (u64, u64)> = std::collections::HashMap::new();
+    let mut by_stack: std::collections::HashMap<Vec<u64>, (u64, u64, Vec<usize>)> = std::collections::HashMap::new();
     for (i, place) in places.iter().enumerate() {
         let bytes = sizes[i].load(Relaxed);
-        if place.load(Relaxed) == 0 || bytes == 0 {
+        let at = place.load(Relaxed);
+        if at == 0 || bytes == 0 {
             continue;
         }
         let stack: Vec<u64> = stacks[i].iter().map(|f| f.load(Relaxed)).take_while(|&f| f != 0).collect();
         let e = by_stack.entry(stack).or_default();
         e.0 += scale;
         e.1 += bytes * scale;
+        e.2.push(at);
     }
     let mut groups: Vec<_> = by_stack.into_iter().collect();
     groups.sort_by_key(|(_, e)| std::cmp::Reverse(e.1));
-    for (stack, (n, bytes)) in groups.iter().take(24) {
+    for (stack, (n, bytes, places)) in groups.iter().take(24) {
         let frames: Vec<String> = stack
             .iter()
             .map(|&f| if f >= base && f - base < 1 << 30 { format!("victory.exe+{:#x}", f - base) } else { format!("{f:#x}") })
             .collect();
-        tracing::info!("{what}: {n} blocks {:.1} MB made at {}", *bytes as f64 / (1 << 20) as f64, frames.join(" "));
+        // Where they are, so a scan of the process's pages can be matched to the code that made them.
+        let at: Vec<String> = places.iter().take(16).map(|p| format!("{p:#x}")).collect();
+        tracing::info!("{what}: {n} blocks {:.1} MB made at {} (blocks at {})", *bytes as f64 / (1 << 20) as f64, frames.join(" "), at.join(" "));
     }
 }
 
