@@ -796,6 +796,47 @@ pub(crate) fn wrote(at: usize, len: usize) {
     }
 }
 
+/// `VICTORY_SKIP_UNWRITTEN=1` (off by default): a host copy's first take of
+/// a page the title never wrote since it allocated it (write-watched memory,
+/// nothing in the journal) leaves the copy's zeros and reads nothing:
+/// reading such a page makes the host give it memory. Writes the kernel does
+/// not watch ([`unseen`]) count as writes.
+pub(crate) fn skip_unwritten() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SKIP_UNWRITTEN").is_some_and(|v| v == "1"))
+}
+
+/// Title memory `[at, at + len)` may be written where write watching does not
+/// see it (the card in place, the kernel's file reads): with
+/// [`skip_unwritten`], noted in the journal as written now.
+pub(crate) fn unseen(at: usize, len: usize) {
+    if !skip_unwritten() || len == 0 {
+        return;
+    }
+    // shortcut: a length past 1 GiB (a saturated `fread` size) is cut there; no title read is that long.
+    let end = at.saturating_add(len.min(1 << 30));
+    let mut j = journal_mut();
+    let now = next_asking();
+    if j.kept {
+        // As in `wrote`: copies taken from now on count as after these.
+        j.ahead_asked = now;
+    }
+    for page in at / PAGE..end.div_ceil(PAGE) {
+        j.note(page, WHOLE, now);
+    }
+}
+
+/// Whether `[start, end)` lies in write-watched memory of one reservation:
+/// its pages' writes since they were allocated are all in the journal or
+/// still with the kernel. Nothing is reset.
+pub(crate) fn kernel_watched(start: usize, end: usize) -> bool {
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    let (from, to) = (start / KERNEL_PAGE * KERNEL_PAGE, end.div_ceil(KERNEL_PAGE) * KERNEL_PAGE);
+    let (mut found, mut count, mut granularity) = (0usize, 1usize, 0u32);
+    // SAFETY: room for the one address asked for; flags 0 reset nothing.
+    unsafe { GetWriteWatch(0, from as *const _, to - from, (&raw mut found).cast(), &mut count, &mut granularity) == 0 }
+}
+
 /// The blocks of `[at, at + len)` whose pages the title shows at other
 /// addresses too, and there.
 fn elsewhere(at: usize, len: usize) -> Vec<(usize, Vec<usize>)> {
@@ -2223,6 +2264,7 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    unseen(at, len);
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
@@ -2250,6 +2292,7 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    unseen(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     {
         let mut g = guards_timed();
@@ -2994,6 +3037,34 @@ mod tests {
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    #[test]
+    fn kernel_watched_tells_watched_memory_and_resets_nothing() {
+        // SAFETY: fresh allocations, freed at the end.
+        let (watched, plain) = unsafe {
+            (
+                VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) as usize,
+                VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize,
+            )
+        };
+        assert!(watched != 0 && plain != 0);
+        // SAFETY: committed pages of ours.
+        unsafe { ((watched + PAGE + 100) as *mut u8).write(1) };
+        // Off the 4 KiB lines, and the whole allocation.
+        assert!(kernel_watched(watched + 10, watched + PAGE + 200));
+        assert!(kernel_watched(watched, watched + 2 * PAGE));
+        assert!(!kernel_watched(plain, plain + PAGE));
+        // Past the allocation's end: not one reservation.
+        assert!(!kernel_watched(watched + PAGE, watched + 3 * PAGE));
+        // The write is still the kernel's to report.
+        let (now, found) = writes(watched, watched + 2 * PAGE, false).expect("watched");
+        assert!(found.contains(&(watched / PAGE + 1, now)), "{found:?}");
+        // SAFETY: ours, unused from here.
+        unsafe {
+            VirtualFree(watched as *mut _, 0, MEM_RELEASE);
+            VirtualFree(plain as *mut _, 0, MEM_RELEASE);
+        }
+    }
 
     #[test]
     fn written_pages_are_reported_to_every_asker() {

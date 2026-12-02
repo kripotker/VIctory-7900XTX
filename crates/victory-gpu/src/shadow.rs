@@ -463,6 +463,10 @@ fn window_card_most() -> u64 {
 /// Bytes alive of windows' card sides ([`window_card_most`]).
 static WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// Bytes of title memory first copies left unread, never written
+/// ([`crate::watch::skip_unwritten`]).
+static UNREAD: AtomicU64 = AtomicU64::new(0);
+
 /// A buffer in the card's memory for a window of `size` bytes, if it is to
 /// be there ([`window_card_most`]).
 fn window_card_for(size: u64) -> Option<ID3D12Resource> {
@@ -2948,6 +2952,28 @@ pub(crate) fn window_use() -> [u64; 8] {
             .join(", ")
     };
     tracing::info!("our windows by size, never copied: asked with a length: {}; root views: {}", line(0), line(1));
+    // The biggest stretches of title memory in place (opened as host heaps: every page of them locked into
+    // memory), for a scan of the process's pages to be laid over.
+    let mut placed: Vec<(u64, u64, &str)> = loose
+        .values()
+        .filter(|s| s.place.is_some())
+        .map(|s| (s.len, s.start, if s.unsized_asks.load(Ordering::Relaxed) > 0 { "root" } else { "window" }))
+        .collect();
+    // Copies read the title's pages too (a first read of an untouched page makes it resident), for the dump only.
+    let mut copied: Vec<(u64, u64, &str)> = loose.values().filter(|s| s.place.is_none()).map(|s| (s.len, s.start, "copywin")).collect();
+    drop(loose);
+    for s in BUFFERS.read().unwrap_or_else(|e| e.into_inner()).values().filter_map(|e| e.shadow.as_ref()) {
+        if s.place.is_some() { placed.push((s.len, s.start, "buffer")) } else { copied.push((s.len, s.start, "copybuf")) }
+    }
+    placed.sort_unstable_by(|a, b| b.cmp(a));
+    let top: Vec<String> = placed.iter().take(40).map(|(len, start, what)| format!("{what} {start:#x}+{len:#x}")).collect();
+    tracing::info!("title memory in place, the biggest: {}", top.join(", "));
+    tracing::info!("first copies left unread as never written: {} MB", UNREAD.load(Ordering::Relaxed) >> 20);
+    // `VICTORY_INPLACE_DUMP=<file>`: all of them, one per line, rewritten at each memory line.
+    if let Some(path) = std::env::var_os("VICTORY_INPLACE_DUMP") {
+        let all: String = placed.iter().chain(&copied).map(|(len, start, what)| format!("{what} {start:#x} {len:#x}\n")).collect();
+        let _ = std::fs::write(path, all);
+    }
     out
 }
 
@@ -4142,6 +4168,8 @@ impl Shadow {
         let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
         // Pages taken before and written since: in the order of their runs.
         let mut again_at: Vec<(usize, u64)> = Vec::new();
+        // Asked once, if a page is found never written ([`crate::watch::skip_unwritten`]).
+        let mut watched = None::<bool>;
         let last = (to - 1) / PAGE;
         for page in from / PAGE..=last {
             let write = match writes.peek() {
@@ -4153,7 +4181,22 @@ impl Shadow {
             };
             let at = &mut copied[page - base];
             let taken = (*at).max(ranged);
-            if taken == 0 || write > taken {
+            if taken == 0
+                && write == 0
+                && crate::watch::skip_unwritten()
+                && *watched.get_or_insert_with(|| crate::watch::kernel_watched(from, to))
+            {
+                // Zeros since the title allocated it, as the new copy is: taken.
+                let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+                let (a, e) = ((page * PAGE).max(start).max(from), ((page + 1) * PAGE).min(end).min(to));
+                if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
+                    *at = now;
+                }
+                UNREAD.fetch_add((e - a) as u64, Ordering::Relaxed);
+                if let Some((first, known)) = run.take() {
+                    runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
+                }
+            } else if taken == 0 || write > taken {
                 // A page only partly in the range is copied in part: it
                 // stays stale for the rest.
                 let (start, end) = (self.start as usize, (self.start + self.len) as usize);

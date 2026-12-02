@@ -55,6 +55,11 @@ if ($LowMemory) {
     # Series X at the boat: those copies 737 MB resident against 914, no buffer view refused, same fps (run xtight1
     # against xwin1).
     $settings.VICTORY_TIGHT_COPIES = '1'
+    # A copy's first take of title pages the title never wrote (write-watched, nothing in the journal) reads nothing:
+    # reading made each a resident zero page. Series X at the boat: the title's memory 1.50-1.58 GB resident against
+    # 1.80-1.81, its render target pool 470 MiB against 662 (runs xrt5, xsk1 against xrt4, xsk0); fps the same
+    # (18.9 against 19.7 aligned, within the spread), the shirt right.
+    $settings.VICTORY_SKIP_UNWRITTEN = '1'
     # Shader containers and translations in a temporary file, read back on first use and when a pipeline is made:
     # 189 + 204 MB less (Series S, runs sspill1, sdxil1; all 3,299 used shaders translated as before).
     $settings.VICTORY_SPILL_SHADERS = '1'
