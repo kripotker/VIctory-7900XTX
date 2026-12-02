@@ -77,7 +77,11 @@ console model: less memory, lower resolution. The script gives it the title's
 own upscaler, as on Series X: with FidelityFX, the console's choice, hair and
 beards come out speckled. With both switches the title's texture streaming pool
 is 2560 MiB instead of 3977 (`VICTORY_SERIES_S_STREAM_MB`): about 1.4 GB less
-RAM, close-up textures the same.
+RAM, close-up textures the same. On Series X, `-LowMemory` also outputs and
+renders 1080p instead of 4K rendered at 2560x1440 (`VICTORY_OUTPUT`,
+`VICTORY_RENDER_SCALE`) and caps its streaming pool at 4096 MiB instead of 6236
+(`VICTORY_SERIES_X_STREAM_MB`): about 1 GB less RAM and 1 GB less card memory
+and 2-3 fps more at the boat.
 
 On a hybrid-graphics PC, the runtime and offline pipeline checks prefer a
 high-performance adapter with Shader Model 6.6. The runtime logs its adapter

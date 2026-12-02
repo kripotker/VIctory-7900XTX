@@ -69,6 +69,12 @@ if ($Console -eq 'series-s') {
         # spool25c, spool0b); 9.3 against 12.4-13.9 GB in an earlier pair (spool25 against neon1, plazy0).
         $settings.VICTORY_SERIES_S_STREAM_MB = '2560'
     }
+} elseif ($LowMemory) {
+    # Series X: a 1080p output rendered at 1080p, not 4K rendered at 2560x1440. At the boat, desktop: RAM 17.3-17.6
+    # GB against 18.4, card 7.1-7.5 GB against 8.2-8.5, 19.6 and 18.6 fps against 16.6 (runs xlap1, xout1 against
+    # xbase1, measured 10-180 s after the load). The streaming pool at 4096 MiB, not 6236: no change at the boat,
+    # where the title fills less than that; it bounds the pool later on. -More @{VICTORY_OUTPUT='3840x2160'} for 4K.
+    $settings.VICTORY_OUTPUT = '1920x1080'; $settings.VICTORY_RENDER_SCALE = '1.0'; $settings.VICTORY_SERIES_X_STREAM_MB = '4096'
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
