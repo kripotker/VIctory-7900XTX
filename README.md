@@ -81,8 +81,8 @@ RAM, close-up textures the same. On Series X, `-LowMemory` also outputs
 2560x1440 rendered at 1920x1080 instead of 4K rendered at 2560x1440
 (`VICTORY_OUTPUT`, `VICTORY_RENDER_SCALE`; the title takes only its own display
 modes, so a laptop's 2800x1800 is not possible) and caps its streaming pool at
-4096 MiB instead of 6236 (`VICTORY_SERIES_X_STREAM_MB`): about 0.7 GB less RAM,
-0.8 GB less card memory and 2.6 fps more at the boat.
+2560 MiB instead of 6236 (`VICTORY_SERIES_X_STREAM_MB`): at the boat the pool
+holds 1.8 GB instead of 5.2, the card ~1 GB less, close-ups the same, ~3 fps more.
 
 On a hybrid-graphics PC, the runtime and offline pipeline checks prefer a
 high-performance adapter with Shader Model 6.6. The runtime logs its adapter

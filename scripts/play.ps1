@@ -74,9 +74,12 @@ if ($Console -eq 'series-s') {
     # break, runs xnat1, xnat2) rendered at 1920x1080, not 4K rendered at 2560x1440. At the boat, desktop: RAM
     # 17.3-17.9 GB against 18.4, card 7.3-7.7 GB against 8.2-8.5, 19.2 fps against 16.6 (run xq1440 against xbase1,
     # measured 10-180 s after the load); 1080p output at 1080p was the same within the spread (xlap1, xout1). The
-    # streaming pool at 4096 MiB, not 6236: no change at the boat, where the title fills less than that; it bounds
-    # the pool later on. -More @{VICTORY_OUTPUT='1920x1080'; VICTORY_RENDER_SCALE='1.0'} for 1080p.
-    $settings.VICTORY_OUTPUT = '2560x1440'; $settings.VICTORY_RENDER_SCALE = '0.75'; $settings.VICTORY_SERIES_X_STREAM_MB = '4096'
+    # streaming pool at 2560 MiB, as on Series S, not 6236: the title fills its pool whatever the size (resident at the
+    # boat 5217 MiB at 6236, 3313 at 4096, 1843 at 2560; the pool is a mapped section, so private bytes do not show
+    # it). 2560 against 4096: 12.7 GB resident against 15.4, 7.3-8.2 GB of RAM free against 5.1-5.7, close-ups the
+    # same, 19.5 fps against 17.4 (runs xmap2, xmap1). -More @{VICTORY_OUTPUT='1920x1080'; VICTORY_RENDER_SCALE='1.0'}
+    # for 1080p.
+    $settings.VICTORY_OUTPUT = '2560x1440'; $settings.VICTORY_RENDER_SCALE = '0.75'; $settings.VICTORY_SERIES_X_STREAM_MB = '2560'
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
