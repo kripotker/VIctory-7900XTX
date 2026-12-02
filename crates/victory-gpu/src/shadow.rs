@@ -2910,11 +2910,21 @@ pub(crate) fn windows() -> [u64; 3] {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_use() -> [u64; 8] {
     let mut out = [0u64; 8];
+    // Of our own windows (not in place), by kind (sized ask, root view) and
+    // size (<=64K, <=256K, <=1M, <=4M, more): windows, bytes, bytes never copied.
+    let mut never = [[[0u64; 3]; 5]; 2];
     let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
     for s in loose.values() {
         let copied = s.copied.lock().unwrap_or_else(|e| e.into_inner());
         let pages = copied.iter().filter(|&&at| at != 0).count() as u64;
         out[0] += (pages * PAGE as u64).min(s.len);
+        if s.place.is_none() {
+            let size = [64u64 << 10, 256 << 10, 1 << 20, 4 << 20].iter().position(|&e| s.len <= e).unwrap_or(4);
+            let n = &mut never[usize::from(s.unsized_asks.load(Ordering::Relaxed) > 0)][size];
+            n[0] += 1;
+            n[1] += s.len;
+            n[2] += s.len.saturating_sub(pages * PAGE as u64);
+        }
         if crate::host::references(&s.buffer) > 1 {
             out[1] += 1;
             out[2] += s.len;
@@ -2929,6 +2939,15 @@ pub(crate) fn window_use() -> [u64; 8] {
         }
     }
     out[7] = window();
+    let line = |k: usize| {
+        never[k]
+            .iter()
+            .zip(["<=64K", "<=256K", "<=1M", "<=4M", ">4M"])
+            .map(|(n, name)| format!("{name} {} {} MB ({} never copied)", n[0], n[1] >> 20, n[2] >> 20))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    tracing::info!("our windows by size, never copied: asked with a length: {}; root views: {}", line(0), line(1));
     out
 }
 
@@ -5275,12 +5294,22 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     Some(made)
 }
 
+/// `VICTORY_TIGHT_COPIES=1`: copies of title buffers sized to 4 KiB, not 64
+/// KiB ([`make_buffer_copy`]).
+fn tight_copies() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_TIGHT_COPIES"))
+}
+
 /// The copy of the title buffer `[start, start + len)`: in place if its
 /// memory can be opened, else a buffer of ours.
 fn make_buffer_copy(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // Rounded up so that views ending in the buffer's last 256 bytes fit.
     // Shaders write some buffers (unordered access), so not upload memory.
-    let size = len.next_multiple_of(1 << 16);
+    // `VICTORY_TIGHT_COPIES=1`: to 4 KiB past those 256 bytes instead of 64
+    // KiB; the copy is resident whole for the card, and 1,445 title buffers
+    // under 4 KiB took 90 MB at 64 KiB each (Series X at the boat, xscan3).
+    let size = if tight_copies() { (len + 256).next_multiple_of(4 << 10) } else { len.next_multiple_of(1 << 16) };
     // In place, if asked for and the memory can be opened
     // (`crate::inplace::place_for`): the buffer is the title's own
     // memory. Not the big ones `cards` puts in the card's memory: those
@@ -5369,7 +5398,9 @@ fn window() -> u64 {
 }
 
 /// The window grid in bytes for a setting in KiB: a power of two from
-/// 64 KiB to 4 MiB, 4 MiB for anything else.
+/// 64 KiB to 4 MiB, 4 MiB for anything else. (16 KiB, Series X at the boat:
+/// windows never copied 59 MB against 121, but twice the windows and ~3 fps
+/// less, run xgrid16 against xtight1.)
 fn grid(kb: Option<u64>) -> u64 {
     match kb {
         Some(kb) if kb.is_power_of_two() && (64..=4096).contains(&kb) => kb << 10,

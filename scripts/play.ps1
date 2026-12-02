@@ -51,6 +51,10 @@ if ($LowMemory) {
     # 230-320 s: windows ~0.9 GB, were ~1.6; 41.8-45.4 ms a frame, p99 122-171 ms (were 48.8-49.0, 197-216; runs stail1,
     # stail2 against sbase1, sbase2). Peak RAM within the runs' spread (a scene change at ~180 s sets it either way).
     $settings.VICTORY_TAIL_TO_MAPPED = '1'
+    # Copies of title buffers sized to 4 KiB, not 64: 2,800 title buffers under 16 KiB took 175 MB at 64 KiB each.
+    # Series X at the boat: those copies 737 MB resident against 914, no buffer view refused, same fps (run xtight1
+    # against xwin1).
+    $settings.VICTORY_TIGHT_COPIES = '1'
     # Shader containers and translations in a temporary file, read back on first use and when a pipeline is made:
     # 189 + 204 MB less (Series S, runs sspill1, sdxil1; all 3,299 used shaders translated as before).
     $settings.VICTORY_SPILL_SHADERS = '1'
