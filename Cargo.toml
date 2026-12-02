@@ -71,9 +71,19 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
+# One unit, optimized across crates: our threads took ~6% less CPU in the
+# same scene (list threads 185% -> 173% of a core, DirectStorage 35% -> 27%;
+# run lto1 against kt1), which a CPU-bound laptop turns into frame time.
+# A clean build takes ~4 minutes instead of ~1.
+lto = "fat"
+codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p victory --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
+# Quick builds for measuring; CARGO_PROFILE_DIAG_LTO=fat and
+# CARGO_PROFILE_DIAG_CODEGEN_UNITS=1 build it as release is built.
+lto = false
+codegen-units = 16
