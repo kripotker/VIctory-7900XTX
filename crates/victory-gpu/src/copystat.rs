@@ -587,6 +587,48 @@ fn heap_sample(at: *mut u8) {
     }
 }
 
+/// `VICTORY_OWN_HEAP=1`: our blocks (alignment up to 16) in a heap of their
+/// own (`HeapCreate`), so that the process heap's segments show what others
+/// (the driver) keep there. 0 until asked, 1: the system's heap.
+static OWN_HEAP: AtomicU64 = AtomicU64::new(0);
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    // (Not in windows-sys' features here; reading it allocates nothing.)
+    fn GetEnvironmentVariableW(name: *const u16, buffer: *mut u16, size: u32) -> u32;
+}
+
+fn own_heap() -> Option<windows_sys::Win32::Foundation::HANDLE> {
+    use windows_sys::Win32::System::Memory::HeapCreate;
+    match OWN_HEAP.load(Relaxed) {
+        0 => {
+            // (No allocation here: the environment is read without one.)
+            let on = {
+                let mut buf = [0u16; 4];
+                let key = [b'V', b'I', b'C', b'T', b'O', b'R', b'Y', b'_', b'O', b'W', b'N', b'_', b'H', b'E', b'A', b'P', 0u8].map(u16::from);
+                // SAFETY: a NUL-terminated name and a buffer of the size given.
+                let n = unsafe { GetEnvironmentVariableW(key.as_ptr(), buf.as_mut_ptr(), 4) };
+                n == 1 && buf[0] == u16::from(b'1')
+            };
+            // SAFETY: a growable heap with default options.
+            let h = if on { (unsafe { HeapCreate(0, 0, 0) }) as usize as u64 } else { 1 };
+            let h = if h == 0 { 1 } else { h };
+            match OWN_HEAP.compare_exchange(0, h, Relaxed, Relaxed) {
+                Ok(_) => (h > 1).then_some(h as _),
+                Err(there) => (there > 1).then_some(there as _),
+            }
+        }
+        1 => None,
+        h => Some(h as _),
+    }
+}
+
+/// The heap a block of `layout` is in: ours ([`own_heap`]) for alignments the
+/// heap gives by itself (16), else none (the system's allocator).
+fn heap_for(layout: std::alloc::Layout) -> Option<windows_sys::Win32::Foundation::HANDLE> {
+    if layout.align() > 16 { None } else { own_heap() }
+}
+
 /// The system's allocator with every block counted in [`OWN`] (two atomic
 /// additions per allocation and per release: diagnostics builds only).
 struct Counting;
@@ -595,8 +637,12 @@ struct Counting;
 // counters are kept beside it.
 unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
-        // SAFETY: the caller's contract, passed on.
-        let at = unsafe { std::alloc::System.alloc(layout) };
+        use windows_sys::Win32::System::Memory::HeapAlloc;
+        // SAFETY: the caller's contract, passed on; our heap gives 16-byte alignment.
+        let at = match heap_for(layout) {
+            Some(h) => unsafe { HeapAlloc(h, 0, layout.size()) }.cast::<u8>(),
+            None => unsafe { std::alloc::System.alloc(layout) },
+        };
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
@@ -607,8 +653,12 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     }
 
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
-        // SAFETY: the caller's contract, passed on.
-        let at = unsafe { std::alloc::System.alloc_zeroed(layout) };
+        use windows_sys::Win32::System::Memory::{HEAP_ZERO_MEMORY, HeapAlloc};
+        // SAFETY: as in `alloc`.
+        let at = match heap_for(layout) {
+            Some(h) => unsafe { HeapAlloc(h, HEAP_ZERO_MEMORY, layout.size()) }.cast::<u8>(),
+            None => unsafe { std::alloc::System.alloc_zeroed(layout) },
+        };
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
@@ -621,13 +671,21 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
         own(layout.size(), false);
         big(at, layout.size(), false);
         mid(at, layout.size(), false);
-        // SAFETY: the caller's contract, passed on.
-        unsafe { std::alloc::System.dealloc(at, layout) };
+        // SAFETY: the caller's contract, passed on, to the heap it came from.
+        match heap_for(layout) {
+            Some(h) => unsafe {
+                windows_sys::Win32::System::Memory::HeapFree(h, 0, at.cast());
+            },
+            None => unsafe { std::alloc::System.dealloc(at, layout) },
+        }
     }
 
     unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
-        // SAFETY: the caller's contract, passed on.
-        let moved = unsafe { std::alloc::System.realloc(at, layout, size) };
+        // SAFETY: the caller's contract, passed on, in the heap it came from.
+        let moved = match heap_for(layout) {
+            Some(h) => unsafe { windows_sys::Win32::System::Memory::HeapReAlloc(h, 0, at.cast(), size) }.cast::<u8>(),
+            None => unsafe { std::alloc::System.realloc(at, layout, size) },
+        };
         if !moved.is_null() {
             own(layout.size(), false);
             own(size, true);

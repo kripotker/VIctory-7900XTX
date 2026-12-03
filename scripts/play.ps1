@@ -60,6 +60,11 @@ if ($LowMemory) {
     # 1.80-1.81, its render target pool 470 MiB against 662 (runs xrt5, xsk1 against xrt4, xsk0); fps the same
     # (18.9 against 19.7 aligned, within the spread), the shirt right.
     $settings.VICTORY_SKIP_UNWRITTEN = '1'
+    # Idle host copies of textures go after 30 s on any card, as they already do where the card's memory is the PC's
+    # (else the card keeps them 10 minutes). Series X at the boat, 7900 XTX: card 7.2 GB against 10.0, RAM the same,
+    # 20.0 fps against 18.9 aligned (run xidle30 against xsk1); 10 s saved no more (xheap1, xrtcov1) and had the
+    # shirt wrong in 2 of 4 runs, 30 s right.
+    $settings.VICTORY_TEXTURE_IDLE_S = '30'
     # Shader containers and translations in a temporary file, read back on first use and when a pipeline is made:
     # 189 + 204 MB less (Series S, runs sspill1, sdxil1; all 3,299 used shaders translated as before).
     $settings.VICTORY_SPILL_SHADERS = '1'

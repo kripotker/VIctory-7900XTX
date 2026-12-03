@@ -2418,6 +2418,9 @@ pub(crate) static SWEPT_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sy
 pub(crate) fn targets_census() -> [u64; 12] {
     use std::sync::atomic::Ordering::Relaxed;
     let mut c = [0u64; 12];
+    // The title memory the copies the host renders to stand for, as
+    // (start, host bytes): whether the title lays several in the same memory.
+    let mut spans: Vec<(u64, u64)> = Vec::new();
     let all = textures();
     for &at in all.iter() {
         // SAFETY: as in `let_go_idle`.
@@ -2429,6 +2432,9 @@ pub(crate) fn targets_census() -> [u64; 12] {
         let copied_into = host.filled && crate::texture::host_wrote(at);
         if host.filled && !copied_into {
             continue;
+        }
+        if !copied_into {
+            spans.push((r.data() as u64, host.bytes));
         }
         let bytes = host.bytes + twin.as_ref().map_or(0, |t| t.colour.bytes);
         let mut add = |i: usize| {
@@ -2459,6 +2465,21 @@ pub(crate) fn targets_census() -> [u64; 12] {
             add(10);
         }
     }
+    spans.sort_unstable();
+    let (mut union, mut end) = (0u64, 0u64);
+    for &(start, n) in &spans {
+        let stop = start + n;
+        if stop > end {
+            union += stop - start.max(end);
+            end = stop;
+        }
+    }
+    tracing::info!(
+        "copies the host renders to: {} of {} MB lie over {} MB of title memory (the rest shares memory with others)",
+        spans.len(),
+        spans.iter().map(|s| s.1).sum::<u64>() >> 20,
+        union >> 20
+    );
     c
 }
 
