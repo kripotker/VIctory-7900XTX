@@ -9,6 +9,8 @@
 # -LowMemory    the card reads the game's memory where it is instead of from copies: about 1 GB less RAM, for PCs whose
 #               graphics share their memory (integrated). On a card of its own it reads over PCIe: no slower on Windows
 #               with a 7900 XTX, 2.5 times slower on Linux/Proton (RADV) with one.
+# -Fast         with -LowMemory on Series X: a 1080p output rendered at 1440x810 and a 1536 MiB streaming pool. Fewer
+#               long frames and less memory, a softer picture (small logos a little blurred).
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 param(
     [Parameter(Mandatory)][string]$Exe,
@@ -17,7 +19,8 @@ param(
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [hashtable]$More = @{},
     [ValidateSet('series-x', 'series-s')][string]$Console = 'series-x',
-    [switch]$LowMemory
+    [switch]$LowMemory,
+    [switch]$Fast
 )
 $settings = @{
     VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
@@ -94,6 +97,13 @@ if ($Console -eq 'series-s') {
     # same, 19.5 fps against 17.4 (runs xmap2, xmap1). -More @{VICTORY_OUTPUT='1920x1080'; VICTORY_RENDER_SCALE='1.0'}
     # for 1080p.
     $settings.VICTORY_OUTPUT = '2560x1440'; $settings.VICTORY_RENDER_SCALE = '0.75'; $settings.VICTORY_SERIES_X_STREAM_MB = '2560'
+    if ($Fast) {
+        # The smaller pool takes the long frames out of the streaming after the load. Desktop, 7900 XTX, at the boat,
+        # measured 10-180 s after the load: 25.1-25.5 fps, 24-119 frames over 100 ms, RAM + card 19.0-19.4 GB, the
+        # shirt right (runs xres2, xres3) against 21.1 fps, 239, 20.6 GB (xfinal1). From 100 s on, gameplay on the boat
+        # stays at 19-21 fps either way: that part is CPU-bound.
+        $settings.VICTORY_OUTPUT = '1920x1080'; $settings.VICTORY_SERIES_X_STREAM_MB = '1536'
+    }
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }

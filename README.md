@@ -83,6 +83,11 @@ RAM, close-up textures the same. On Series X, `-LowMemory` also outputs
 modes, so a laptop's 2800x1800 is not possible) and caps its streaming pool at
 2560 MiB instead of 6236 (`VICTORY_SERIES_X_STREAM_MB`): at the boat the pool
 holds 1.8 GB instead of 5.2, the card ~1 GB less, close-ups the same, ~3 fps more.
+Adding `-Fast` outputs 1920x1080 (rendered at 1440x810) with a 1536 MiB pool:
+at the boat on a 7900 XTX, 25.1-25.5 fps against 21.1, 24-119 frames over
+100 ms against 239, and 19.0-19.4 GB of RAM and card memory against 20.6, at
+the cost of a softer picture (small logos slightly blurred). Gameplay on the
+boat itself stays at 19-21 fps either way. A 1024 MiB pool never finishes loading.
 
 On a hybrid-graphics PC, the runtime and offline pipeline checks prefer a
 high-performance adapter with Shader Model 6.6. The runtime logs its adapter
