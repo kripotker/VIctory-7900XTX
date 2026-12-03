@@ -2234,6 +2234,35 @@ impl State {
         self.heap_textures(list, heap, host);
         crate::texture::BAKING.set(false);
         PASS_BUDGET.set(None);
+        // Diagnostics: at a frame's first bake, the textures still away when
+        // the bake is recorded, looked at again when its list is submitted.
+        #[cfg(feature = "diagnostics")]
+        if bake && first {
+            let away: Vec<(u64, usize)> = host
+                .texture_slots_away()
+                .into_iter()
+                .filter_map(|index| match heap.handle(index).and_then(crate::descriptor::view)? {
+                    View::Placed(false, resource, desc) => {
+                        let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                        let len = crate::resource::placed_bytes_from(&resource, crate::resource::first_mip(&desc)).unwrap_or(1);
+                        Some((address, len as usize))
+                    }
+                    _ => None,
+                })
+                .filter(|&(at, len)| crate::texture::mapped_bytes(at as *const u8, len) == 0)
+                .collect();
+            let recorded = std::time::Instant::now();
+            list.defer_host(move || {
+                let now = away.iter().filter(|&&(at, len)| crate::texture::mapped_bytes(at as *const u8, len) > 0).count();
+                tracing::info!(
+                    frame,
+                    away_when_recorded = away.len(),
+                    there_at_submission = now,
+                    ms_between = recorded.elapsed().as_millis() as u64,
+                    "a bake's textures that were away when it was recorded, at its list's submission"
+                );
+            });
+        }
         if bake {
             BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
             // Diagnostics: what a bake draw still finds unready right after its pass.

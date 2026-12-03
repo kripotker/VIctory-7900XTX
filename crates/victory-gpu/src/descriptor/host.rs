@@ -1962,6 +1962,14 @@ impl HostHeap {
     /// it was uploaded before (in part, or whole and waiting for another
     /// look): for the card accounting line
     /// (`crate::resource::card_accounting`).
+    /// Diagnostics: the queued slots whose memory was not there at their
+    /// last look.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn texture_slots_away(&self) -> Vec<u32> {
+        let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        textures.slots.iter().filter(|(_, w)| w.mapped == 0 && w.looks > 0).map(|(&i, _)| i).collect()
+    }
+
     pub(crate) fn texture_slots_all_due(&self, frame: u64) -> Vec<(u32, bool)> {
         let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         textures
