@@ -2158,6 +2158,27 @@ impl State {
         }
         let bake = bake_ms > 0
             && p.stages.iter().any(|s| BAKE_PIXEL_SHADERS.contains(&s.shader.hash.as_str()));
+        // Diagnostics: pixel shaders that draw as the bake does (a 256x256
+        // viewport) yet are not among the known bake programs, once each.
+        #[cfg(feature = "diagnostics")]
+        if !bake
+            && let (Some(v), Some(ps)) = (self.viewports.first(), p.stages.last())
+            && v.Width == 256.0
+            && v.Height == 256.0
+        {
+            static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if !seen.contains(&ps.shader.hash) {
+                seen.push(ps.shader.hash.clone());
+                tracing::info!(
+                    pixel = %ps.shader.hash.get(..16).unwrap_or(&ps.shader.hash),
+                    x = v.TopLeftX,
+                    y = v.TopLeftY,
+                    pipeline = %p.name,
+                    "a draw into a 256x256 viewport by a pixel shader not known as the bake's"
+                );
+            }
+        }
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         // The milliseconds this frame's bake draws have taken so far: a
         // frame has several, and together they get `bake_ms`.
@@ -2215,6 +2236,22 @@ impl State {
         PASS_BUDGET.set(None);
         if bake {
             BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
+            // Diagnostics: what a bake draw still finds unready right after its pass.
+            #[cfg(feature = "diagnostics")]
+            {
+                let (_, after) = host.texture_slots_due(frame, 0);
+                tracing::info!(
+                    frame,
+                    bakes = n,
+                    ms = began.elapsed().as_millis() as u64,
+                    served = BAKE_SERVED.load(Ordering::Relaxed) != 0,
+                    queued = after[0],
+                    due = after[1],
+                    waiting_for_memory = after[2],
+                    in_part = after[3],
+                    "a bake's pass done: what is still not on the card"
+                );
+            }
         }
     }
 
