@@ -2578,6 +2578,30 @@ impl State {
                 let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
                 if mapped == 0 {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
+                    // Diagnostics: ahead of a bake, a slot judged away whose
+                    // first page the system has committed (our record of
+                    // shown views and the system disagree).
+                    #[cfg(feature = "diagnostics")]
+                    if crate::texture::BAKING.get() {
+                        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+                        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                        // SAFETY: a query about an address, into a sized structure.
+                        let asked = unsafe { VirtualQuery(address as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+                        if asked != 0 && info.State == MEM_COMMIT {
+                            static SAID: AtomicU64 = AtomicU64::new(0);
+                            let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+                            if n <= 300 || n.is_power_of_two() {
+                                tracing::warn!(
+                                    slot = index,
+                                    address = format_args!("{address:#x}"),
+                                    bytes = len,
+                                    first_level = first,
+                                    n,
+                                    "ahead of a bake: a texture judged away whose first page the system has committed"
+                                );
+                            }
+                        }
+                    }
                     // Streamed out: what the slot showed is let go.
                     host.texture_slot_gone(index);
                     host.texture_slot_later(index, write, frame, most);
