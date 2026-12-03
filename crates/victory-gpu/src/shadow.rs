@@ -5242,7 +5242,23 @@ pub(crate) fn window_asks() -> Vec<(u64, u64, u64, u64, bool)> {
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    lookup(address, len, false)
+    lookup(address, len, views_share())
+}
+
+/// Whether [`find`] too takes a window that is there already and holds the
+/// range, as [`find_any`] does (`VICTORY_VIEWS_SHARE=0`: no, as before; it
+/// matters only where windows are cut finer than their cell, [`fine`]). A
+/// descriptor slot then may show another window than the one its view finds
+/// later; the pass over the heap's views makes such a slot again
+/// (`HostHeap::show_current`), so the copy it brings up to date is the one
+/// shown. Series X at the boat, `-LowMemory`: windows 924 MB over 860 MB of
+/// title memory against 824 over 557 (the shared ones are the longer tails),
+/// RAM the same; 21.1-21.3 fps aligned against 19.2-20.6, p99 189-193 ms
+/// against 206-216, 235-249 frames over 100 ms against 260-299 (runs
+/// xshare1-2 against xfollow1-3).
+fn views_share() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEWS_SHARE").is_none_or(|v| v != "0"))
 }
 
 /// As [`find`], for an ask that is done with the copy when its list has
@@ -5250,10 +5266,12 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// buffer objects it takes a window that is there already and holds the
 /// range ([`holder`]), and makes one of its own only if none does.
 ///
-/// [`find`] names a window by the ask alone, which a descriptor slot needs
+/// [`find`] named a window by the ask alone, which a descriptor slot needed
 /// (the slot shows the window its view found when it was made, and the
-/// pass that brings it up to date must find the same one). A draw needs no
-/// such thing: it binds the copy it found and brings that copy up to date.
+/// pass that brings it up to date must find the same one); with slots made
+/// again to show the copy the pass finds, it takes a holder too
+/// ([`views_share`]). A draw needs no such thing: it binds the copy it
+/// found and brings that copy up to date.
 /// Named by the ask alone, every draw's range was a window of its own
 /// wherever the windows are cut finer than 4 MiB: draws that bind
 /// different ranges of the same memory then each copied their range, and
