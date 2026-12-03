@@ -210,7 +210,28 @@ fn recheck_soon() -> bool {
 /// then ([`bake_exact`]): those of notices (1 and 2), and the first looks
 /// again ([`RECHECK_FRAMES`]), these at the frame's first bake alone (a
 /// look reads 48 KiB, and a frame bakes up to sixteen times).
-const BAKE_AHEAD: [u64; 2] = [12, 2];
+///
+/// At the frame's first bake every queued slot is taken, however far off its
+/// next look ([`bake_ahead`]); `VICTORY_BAKE_AHEAD_FRAMES=12` takes those due
+/// within 12 frames, as before. A source looked at a few frames before a
+/// bake and wrong since was baked in for good: the floral shirt at the boat
+/// came out as neon 4x4 blocks, a neon patchwork of rectangles (one per
+/// 256x256 bake draw) or another print in ~40 % of runs (Series X, before:
+/// right in 6 of 11, then 4 of 6); with every slot looked at, right in 6 of
+/// 6 (runs xbake1-6). Cost: ~1.7 fps aligned (18.9-20.0 against 21.1-21.3)
+/// and 275-335 frames over 100 ms against 235-249, in the minute and a half
+/// after the load where the title still bakes; RAM + card the same.
+const BAKE_AHEAD: [u64; 2] = [1 << 40, 2];
+
+/// [`BAKE_AHEAD`], or with `VICTORY_BAKE_AHEAD_FRAMES=<n>` that many frames
+/// at the frame's first bake.
+fn bake_ahead() -> [u64; 2] {
+    static AHEAD: std::sync::OnceLock<[u64; 2]> = std::sync::OnceLock::new();
+    *AHEAD.get_or_init(|| {
+        let n = std::env::var("VICTORY_BAKE_AHEAD_FRAMES").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        n.map_or(BAKE_AHEAD, |n| [n, BAKE_AHEAD[1]])
+    })
+}
 
 /// What [`crate::descriptor::host::HostHeap::texture_news`] said when the
 /// pass before a bake last served all there was, plus one (0: it did not):
@@ -2366,7 +2387,7 @@ impl State {
             let known: std::collections::HashSet<u32> = due.iter().map(|&(index, _)| index).collect();
             static AHEAD: AtomicU64 = AtomicU64::new(u64::MAX);
             let again = AHEAD.swap(frame, Ordering::Relaxed) == frame;
-            let (ahead, _) = host.texture_slots_due(frame + BAKE_AHEAD[usize::from(again)], 1 << 16);
+            let (ahead, _) = host.texture_slots_due(frame + bake_ahead()[usize::from(again)], 1 << 16);
             due.extend(ahead.into_iter().filter(|(index, _)| !known.contains(index)));
         }
         HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
