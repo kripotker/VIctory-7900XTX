@@ -224,6 +224,29 @@ static BAKE_SERVED: AtomicU64 = AtomicU64::new(0);
 const BAKE_PIXEL_SHADERS: [&str; 4] =
     ["c0a7fe77b1862e10", "0d1575a396dfe513", "b7cfd8dda91ebb6b", "280967ad158cee0b"];
 
+/// Diagnostics: the host pipelines bound in each minute, counted and said
+/// once a minute (how many of those made the driver must keep).
+#[cfg(feature = "diagnostics")]
+fn pipelines_used(pso: usize) {
+    static SEEN: std::sync::Mutex<(u64, Option<std::collections::HashSet<usize>>)> = std::sync::Mutex::new((0, None));
+    let now = crate::host::now_ms();
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.0 == 0 {
+        seen.0 = now;
+    }
+    seen.1.get_or_insert_with(Default::default).insert(pso);
+    if now >= seen.0 + 60_000 {
+        let n = seen.1.take().map_or(0, |s| s.len());
+        seen.0 = now;
+        drop(seen);
+        tracing::info!(
+            used = n,
+            slots_followed = SLOTS_FOLLOWED.load(Ordering::Relaxed),
+            "host pipelines bound in the last minute (and buffer slots made again to show their current copy, since the start)"
+        );
+    }
+}
+
 /// Since the start: early runs of the texture pass, and those of them
 /// made for a bake draw.
 pub(crate) static EARLY_TEXTURE_PASSES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -570,6 +593,9 @@ type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
 /// read stale.
 #[cfg(feature = "diagnostics")]
 pub(crate) static HEAP_VIEWS_ELSEWHERE: AtomicU64 = AtomicU64::new(0);
+/// Of those, the slots made again to show the copy brought up to date
+/// (`crate::descriptor::host::HostHeap::show_current`), since the start.
+pub(crate) static SLOTS_FOLLOWED: AtomicU64 = AtomicU64::new(0);
 /// Passes over the view heap's buffer views for shaders that pick them by
 /// index ([`State::heap_buffers`]), and the microseconds they took.
 pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
@@ -909,13 +935,18 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         if host.copied_tabled(index, frame) {
             return None;
         }
-        let view = host.mirror(index, heap.handle(index)?, true)?;
+        let handle = heap.handle(index)?;
+        let view = host.mirror(index, handle, true)?;
         // The copy the slot shows (`buffer_copy`), not the one the
         // view's range alone would find.
         let (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
         #[cfg(feature = "diagnostics")]
         if host.shows(index, &shadow.buffer) == Some(false) {
             HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
+        }
+        // A slot that shows another copy is made again to show this one.
+        if host.show_current(index, handle, &shadow.buffer) {
+            SLOTS_FOLLOWED.fetch_add(1, Ordering::Relaxed);
         }
         let written = crate::picked::on() && view_kind(&view) == Some(ResourceType::Uav);
         Some(((shadow, address, address + len), written))
@@ -1621,6 +1652,8 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
+            #[cfg(feature = "diagnostics")]
+            pipelines_used(self.host_pipeline);
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
         }

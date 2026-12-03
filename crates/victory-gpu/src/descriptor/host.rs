@@ -3480,6 +3480,34 @@ impl HostHeap {
         self.made.get(index).is_some_and(|key| key != 0)
     }
 
+    /// Slot `index` (title record at `handle`) shows a host buffer, and not
+    /// `buffer`, the copy the pass over the heap brings up to date for its
+    /// view: it is made again from the same record, and so shows that copy.
+    /// A slot is made again only when the title writes its record; the copy
+    /// its view finds changes under it when a window is let go and made anew
+    /// (scene changes: 9,400 such slots in 15 s, run xpso1), and the slot
+    /// went on showing a copy nothing brought up to date. Whether it did
+    /// (`VICTORY_SLOT_FOLLOW=0`: never, as before).
+    pub(crate) fn show_current(&self, index: u32, handle: u64, buffer: &ID3D12Resource) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_FOLLOW").is_none_or(|v| v != "0")) {
+            return false;
+        }
+        let Some(shown) = self.kept_in(index) else {
+            return false;
+        };
+        if windows::core::Interface::as_raw(&shown) == windows::core::Interface::as_raw(buffer) {
+            return false;
+        }
+        {
+            let _held = self.made.lock(index);
+            self.quick_is(index, 0);
+            self.made.set(index, 0);
+        }
+        self.mirror(index, handle, true);
+        true
+    }
+
     /// Whether host slot `index` shows `buffer`; `None` if it shows no
     /// resource (diagnostics: a buffer view's slot must show the host copy
     /// that is brought up to date for it).
